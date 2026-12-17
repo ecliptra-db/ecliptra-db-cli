@@ -17,7 +17,11 @@ paths = ["schema"]               # files, directories (recursive, *.sql) or glob
 [apply]
 allow_destructive = false        # allow DROP of schemas, tables, columns, types
 lock_timeout = "10s"             # ms | s | m; applies to table locks and the ecliptra lock
-history_schema = "ecliptra"      # where schema_history is stored; must not be managed
+history_schema = "ecliptra"      # where the history tables live; must not be managed
+
+[migrations]                     # versioned workflow (`ecliptra migrate …`)
+dir = "migrations"
+version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYMMDDHHMMSS, UTC)
 ```
 
 ## Precedence

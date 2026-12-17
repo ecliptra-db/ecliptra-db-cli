@@ -57,7 +57,8 @@ ecliptra check         # exit 0 = in sync, 2 = drift
 ecliptra inspect       # print the current schema as SQL
 ```
 
-Edit the files in `schema/`, then run `plan` / `apply` again. A larger example lives in
+Edit the files in `schema/`, then run `plan` / `apply` again. To ship changes as reviewed,
+numbered migration files instead, see [versioned migrations](docs/migrations.md). A larger example lives in
 [`examples/basic`](examples/basic).
 
 ## Commands
@@ -69,12 +70,14 @@ Edit the files in `schema/`, then run `plan` / `apply` again. A larger example l
 | `plan [--format text\|sql\|json] [--exit-code]` (alias `diff`) | Dry run: show the changes needed. `--exit-code` returns 2 when there are changes. |
 | `apply [--dry-run] [-y] [--allow-destructive]` | Print the plan, ask for confirmation, apply. Non-interactive runs need `--yes`. |
 | `check` | CI / drift gate: exit `0` in sync, `2` drift, `1` error. |
+| `migrate new\|status\|apply\|squash` | Versioned workflow: generate numbered migrations from `schema/`, apply them, squash them into a baseline. See [migrations](docs/migrations.md). |
 
 Global flags: `-c/--config`, `--url`, `--dev-url`, `--schema` (repeatable), `--src` (repeatable), `-v`.
 
 ## Docs
 
 - [Configuration](docs/configuration.md): `ecliptra.toml`, environment variables, TLS
+- [Versioned migrations](docs/migrations.md): `migrate new/apply/status/squash`, baselines and rebasing
 - [How it works](docs/how-it-works.md): planning, safety guarantees, what is managed, limitations
 - [Development](docs/development.md): repository layout, tests, adding a database engine, releasing
 

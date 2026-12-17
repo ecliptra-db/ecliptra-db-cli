@@ -4,10 +4,11 @@
 
 ```
 crates/
-  ecliptra-core/      engine-agnostic: model, diff, plan, Driver + Dialect traits
+  ecliptra-core/      engine-agnostic: model, diff, plan, migration planner, Driver + Dialect traits
   ecliptra-postgres/  Postgres driver: connection/TLS, catalog introspection, DDL dialect, apply
   ecliptra-cli/       the `ecliptra` binary: config, commands, output
-    tests/integration.rs   end-to-end tests: real binary, real Postgres
+    tests/integration.rs   end-to-end tests of the declarative workflow (real binary, real Postgres)
+    tests/migrations.rs    end-to-end tests of `migrate` (generation, apply, squash, rebase)
 examples/basic/       a small example project
 .github/workflows/    ci.yml (lint, unit, integration matrix, MSRV), release.yml
 ```
@@ -20,7 +21,7 @@ Dependencies only point downward: `cli → postgres → core`. The future operat
 ```sh
 cargo build
 cargo test --workspace --lib --bins       # unit tests, no database needed
-cargo test --test integration             # end-to-end, starts postgres:17-alpine via Docker
+cargo test --test integration --test migrations   # end-to-end, starts postgres:17-alpine via Docker
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
 ```
 
@@ -44,6 +45,8 @@ in `tests()`.
      usually).
    - `apply`: serialize appliers, recompute the plan, compare fingerprints, execute (in a
      transaction where the engine has transactional DDL).
+   - `migration_history` / `migrate`: the history table and execution of the steps computed
+     by `ecliptra_core::migrate::plan_migrations` (the baseline rules are shared).
 2. Implement `ecliptra_core::Dialect` to render each `diff::Change` into SQL. If the engine
    can't express a change, report it from the driver as `Error::Unsupported`.
 3. Register the driver in `make_driver` (`crates/ecliptra-cli/src/main.rs`) and in the

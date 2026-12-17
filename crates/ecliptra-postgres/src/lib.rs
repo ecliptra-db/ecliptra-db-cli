@@ -9,14 +9,17 @@
 mod connect;
 mod dialect;
 mod introspect;
+mod migrations;
 
 pub use connect::ConnInfo;
 pub use dialect::{ident, PostgresDialect};
 
 use async_trait::async_trait;
 use connect::{driver_err, format_db_error};
+use ecliptra_core::migrate::AppliedMigration;
 use ecliptra_core::{
-    build_plan, ApplyOptions, ApplyReport, Database, Dialect, Driver, Error, Result, SqlSource,
+    build_plan, ApplyOptions, ApplyReport, Database, Dialect, Driver, Error, MigrateOptions, MigrateReport,
+    MigrationDir, Result, SqlSource,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,5 +199,14 @@ impl Driver for PostgresDriver {
         tx.commit().await.map_err(driver_err)?;
 
         Ok(ApplyReport { fingerprint, statements: statements.len(), duration_ms })
+    }
+
+    async fn migration_history(&self) -> Result<Vec<AppliedMigration>> {
+        let client = self.target.connect().await?;
+        self.read_history(&client).await
+    }
+
+    async fn migrate(&self, dir: &MigrationDir, opts: &MigrateOptions) -> Result<MigrateReport> {
+        self.run_migrations(dir, opts).await
     }
 }

@@ -16,6 +16,26 @@ pub struct FileConfig {
     pub schema: SchemaSection,
     #[serde(default)]
     pub apply: ApplySection,
+    #[serde(default)]
+    pub migrations: MigrationsSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationsSection {
+    pub dir: Option<String>,
+    pub version_format: Option<VersionFormat>,
+}
+
+/// How `migrate new` numbers new files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionFormat {
+    /// 0001, 0002, ...
+    #[default]
+    Sequence,
+    /// UTC timestamp, YYYYMMDDHHMMSS (fewer merge conflicts across branches).
+    Timestamp,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -62,6 +82,8 @@ pub struct Config {
     pub allow_destructive: bool,
     pub lock_timeout: Duration,
     pub history_schema: String,
+    pub migrations_dir: PathBuf,
+    pub version_format: VersionFormat,
 }
 
 impl Config {
@@ -134,6 +156,8 @@ impl Config {
             lock_timeout: parse_duration(file.apply.lock_timeout.as_deref().unwrap_or("10s"))
                 .context("apply.lock_timeout")?,
             history_schema,
+            migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
+            version_format: file.migrations.version_format.unwrap_or_default(),
         })
     }
 }
@@ -255,6 +279,9 @@ mod tests {
             paths = ["sql"]
             [apply]
             lock_timeout = "3s"
+            [migrations]
+            dir = "db/migrations"
+            version_format = "timestamp"
             "#,
         )
         .unwrap();
@@ -269,6 +296,8 @@ mod tests {
         assert_eq!(cfg.schemas, vec!["app"]);
         assert_eq!(cfg.paths, vec![PathBuf::from("conf/sql")]);
         assert_eq!(cfg.lock_timeout, Duration::from_secs(3));
+        assert_eq!(cfg.migrations_dir, PathBuf::from("conf/db/migrations"));
+        assert_eq!(cfg.version_format, VersionFormat::Timestamp);
     }
 
     #[test]
