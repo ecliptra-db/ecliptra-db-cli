@@ -1,0 +1,278 @@
+//! `ecliptra.toml` loading, environment interpolation and CLI overrides.
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const DEFAULT_CONFIG: &str = "ecliptra.toml";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    #[serde(default)]
+    pub database: DatabaseSection,
+    #[serde(default)]
+    pub schema: SchemaSection,
+    #[serde(default)]
+    pub apply: ApplySection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseSection {
+    /// Engine; inferred from the URL scheme when omitted.
+    pub driver: Option<String>,
+    pub url: Option<String>,
+    pub dev_url: Option<String>,
+    pub schemas: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaSection {
+    pub paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplySection {
+    pub allow_destructive: Option<bool>,
+    pub lock_timeout: Option<String>,
+    pub history_schema: Option<String>,
+}
+
+/// Values given on the command line / via environment variables. They win over the file.
+#[derive(Debug, Default)]
+pub struct Overrides {
+    pub url: Option<String>,
+    pub dev_url: Option<String>,
+    pub schemas: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+/// Fully resolved configuration.
+#[derive(Debug)]
+pub struct Config {
+    pub driver: String,
+    pub url: String,
+    pub dev_url: Option<String>,
+    pub schemas: Vec<String>,
+    pub paths: Vec<PathBuf>,
+    pub allow_destructive: bool,
+    pub lock_timeout: Duration,
+    pub history_schema: String,
+}
+
+impl Config {
+    /// Loads `path` (or `./ecliptra.toml` when it exists) and applies `overrides`.
+    pub fn load(path: Option<&Path>, overrides: Overrides) -> Result<Self> {
+        let (file, base_dir) = match path {
+            Some(p) => (read_file(p)?, p.parent().map(Path::to_path_buf).unwrap_or_default()),
+            None if Path::new(DEFAULT_CONFIG).exists() => {
+                (read_file(Path::new(DEFAULT_CONFIG))?, PathBuf::new())
+            }
+            None => (FileConfig::default(), PathBuf::new()),
+        };
+        Self::resolve(file, &base_dir, overrides)
+    }
+
+    fn resolve(file: FileConfig, base_dir: &Path, o: Overrides) -> Result<Self> {
+        let url = match o.url.or(file.database.url) {
+            Some(u) => interpolate(&u).context("database.url")?,
+            None => bail!(
+                "no database URL configured: set database.url in {DEFAULT_CONFIG}, pass --url or set ECLIPTRA_DATABASE_URL"
+            ),
+        };
+        let dev_url = o
+            .dev_url
+            .or(file.database.dev_url)
+            .map(|u| interpolate(&u).context("database.dev_url"))
+            .transpose()?;
+
+        let driver = match file.database.driver {
+            Some(d) => d,
+            None if url.starts_with("postgres://")
+                || url.starts_with("postgresql://")
+                || url.contains("host=") =>
+            {
+                "postgres".into()
+            }
+            None => bail!("cannot infer the database driver from the URL; set database.driver"),
+        };
+
+        let schemas = if !o.schemas.is_empty() {
+            o.schemas
+        } else {
+            file.database.schemas.unwrap_or_else(|| vec!["public".into()])
+        };
+
+        // Paths from the file are relative to the file; paths from the CLI to the cwd.
+        let paths = if !o.paths.is_empty() {
+            o.paths.into_iter().map(PathBuf::from).collect()
+        } else {
+            file.schema
+                .paths
+                .unwrap_or_else(|| vec!["schema".into()])
+                .into_iter()
+                .map(|p| base_dir.join(p))
+                .collect()
+        };
+
+        let history_schema = file.apply.history_schema.unwrap_or_else(|| "ecliptra".into());
+        if schemas.contains(&history_schema) {
+            bail!("apply.history_schema ({history_schema}) must not be one of the managed schemas");
+        }
+
+        Ok(Self {
+            driver,
+            url,
+            dev_url,
+            schemas,
+            paths,
+            allow_destructive: file.apply.allow_destructive.unwrap_or(false),
+            lock_timeout: parse_duration(file.apply.lock_timeout.as_deref().unwrap_or("10s"))
+                .context("apply.lock_timeout")?,
+            history_schema,
+        })
+    }
+}
+
+fn read_file(path: &Path) -> Result<FileConfig> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Expands `${VAR}` and `${VAR:-default}`.
+pub fn interpolate(s: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            bail!("unterminated ${{ in {s:?}");
+        };
+        let expr = &after[..end];
+        let (name, default) = match expr.split_once(":-") {
+            Some((n, d)) => (n, Some(d)),
+            None => (expr, None),
+        };
+        match (std::env::var(name), default) {
+            (Ok(v), _) if !v.is_empty() => out.push_str(&v),
+            (_, Some(d)) => out.push_str(d),
+            _ => bail!("environment variable {name} is not set"),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Parses `250ms`, `10s`, `2m`.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num.parse().with_context(|| format!("invalid duration {s:?}"))?;
+    Ok(match unit {
+        "ms" => Duration::from_millis(n),
+        "s" | "" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n * 60),
+        _ => bail!("invalid duration unit in {s:?} (use ms, s or m)"),
+    })
+}
+
+/// Collects `.sql` files: directories are walked recursively, globs are expanded,
+/// and every entry's files are sorted lexically.
+pub fn collect_sql_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let mut found = Vec::new();
+        let s = p.to_string_lossy();
+        if s.contains(['*', '?', '[']) {
+            for entry in glob::glob(&s).with_context(|| format!("invalid glob {s}"))? {
+                found.push(entry?);
+            }
+        } else if p.is_dir() {
+            walk(p, &mut found)?;
+        } else if p.is_file() {
+            found.push(p.clone());
+        } else {
+            bail!("schema path {} does not exist", p.display());
+        }
+        found.sort();
+        out.extend(found);
+    }
+    if out.is_empty() {
+        bail!("no .sql files found in schema paths {paths:?}");
+    }
+    Ok(out)
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            walk(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "sql") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolation() {
+        std::env::set_var("ECLIPTRA_TEST_HOST", "db.internal");
+        assert_eq!(
+            interpolate("postgres://u@${ECLIPTRA_TEST_HOST}:${ECLIPTRA_TEST_PORT:-5432}/app").unwrap(),
+            "postgres://u@db.internal:5432/app"
+        );
+        assert!(interpolate("${ECLIPTRA_TEST_MISSING}").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert!(parse_duration("2h").is_err());
+    }
+
+    #[test]
+    fn resolve_with_overrides() {
+        let file: FileConfig = toml::from_str(
+            r#"
+            [database]
+            url = "postgres://file/db"
+            schemas = ["app"]
+            [schema]
+            paths = ["sql"]
+            [apply]
+            lock_timeout = "3s"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(
+            file,
+            Path::new("conf"),
+            Overrides { url: Some("postgres://cli/db".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(cfg.url, "postgres://cli/db");
+        assert_eq!(cfg.driver, "postgres");
+        assert_eq!(cfg.schemas, vec!["app"]);
+        assert_eq!(cfg.paths, vec![PathBuf::from("conf/sql")]);
+        assert_eq!(cfg.lock_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<FileConfig>("[database]\nurll = \"x\"").is_err());
+    }
+}

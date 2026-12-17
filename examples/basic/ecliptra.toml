@@ -1,0 +1,10 @@
+[database]
+url = "${DATABASE_URL:-postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable}"
+schemas = ["public"]
+
+[schema]
+paths = ["schema"]
+
+[apply]
+allow_destructive = false
+lock_timeout = "10s"
