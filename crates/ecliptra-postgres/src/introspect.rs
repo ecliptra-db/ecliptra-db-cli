@@ -8,7 +8,7 @@
 use crate::connect::driver_err;
 use ecliptra_core::model::*;
 use ecliptra_core::Result;
-use tokio_postgres::Transaction;
+use tokio_postgres::GenericClient;
 
 /// Excludes objects that belong to an extension.
 const NOT_EXTENSION_MEMBER: &str =
@@ -18,7 +18,7 @@ fn not_ext(oid: &str) -> String {
     NOT_EXTENSION_MEMBER.replace("{oid}", oid)
 }
 
-pub async fn introspect(tx: &Transaction<'_>, schemas: &[String]) -> Result<Database> {
+pub async fn introspect<C: GenericClient>(tx: &C, schemas: &[String]) -> Result<Database> {
     tx.batch_execute("SELECT set_config('search_path', '', true)").await.map_err(driver_err)?;
 
     let mut db = Database::default();

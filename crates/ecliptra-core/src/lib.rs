@@ -16,11 +16,13 @@
 pub mod diff;
 pub mod driver;
 pub mod error;
+pub mod migrate;
 pub mod model;
 pub mod plan;
 
 pub use diff::{diff, Change};
-pub use driver::{ApplyOptions, ApplyReport, Dialect, Driver, SqlSource};
+pub use driver::{ApplyOptions, ApplyReport, Dialect, Driver, MigrateOptions, MigrateReport, SqlSource};
 pub use error::{Error, Result};
+pub use migrate::{MigrationDir, MigrationFile, MigrationPlan};
 pub use model::Database;
 pub use plan::{build_plan, Plan, Step};
