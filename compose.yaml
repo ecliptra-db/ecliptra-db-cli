@@ -1,0 +1,9 @@
+# Local Postgres for trying ecliptra and for running the integration tests against
+# (ECLIPTRA_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"

@@ -1,0 +1,393 @@
+//! End-to-end tests: the real `ecliptra` binary against a real PostgreSQL server.
+//!
+//! One server is shared by all tests (a container started once, or
+//! `ECLIPTRA_TEST_DATABASE_URL`); every test gets its own database, so tests run in parallel.
+//!
+//! Run with `cargo test --test integration`. Requires Docker unless
+//! `ECLIPTRA_TEST_DATABASE_URL` points at a server where the user may create databases.
+
+mod support;
+
+use ecliptra_core::{ApplyOptions, Driver, Error, SqlSource};
+use ecliptra_postgres::PostgresDriver;
+use libtest_mimic::{Arguments, Failed, Trial};
+use predicates::prelude::*;
+use std::sync::Arc;
+use support::{stderr, stdout, Project, Server};
+
+const BASE_SCHEMA: &str = r#"
+CREATE TYPE order_status AS ENUM ('new', 'paid');
+
+CREATE TABLE users (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email      text NOT NULL UNIQUE,
+    name       text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE orders (
+    id       serial PRIMARY KEY,
+    user_id  bigint NOT NULL REFERENCES users (id),
+    status   order_status NOT NULL DEFAULT 'new',
+    amount   numeric(12, 2) NOT NULL CHECK (amount >= 0),
+    note     varchar(200)
+);
+
+CREATE INDEX orders_user_id_idx ON orders (user_id);
+"#;
+
+fn main() {
+    let args = Arguments::from_args();
+    // Listing tests must not start a container.
+    if args.list {
+        libtest_mimic::run(&args, tests(None)).exit();
+    }
+    let server = Arc::new(Server::start());
+    let conclusion = libtest_mimic::run(&args, tests(Some(server.clone())));
+    drop(server); // stops the container before exiting
+    conclusion.exit();
+}
+
+type Case = fn(&Server) -> Result<(), Failed>;
+
+fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
+    let cases: &[(&str, Case)] = &[
+        ("init_scaffolds_a_working_project", init_scaffolds_a_working_project),
+        ("apply_creates_schema_and_check_reports_in_sync", apply_creates_schema_and_check_reports_in_sync),
+        ("dry_run_and_plan_do_not_modify_the_database", dry_run_and_plan_do_not_modify_the_database),
+        ("plan_formats", plan_formats),
+        ("inspect_output_round_trips", inspect_output_round_trips),
+        ("alter_existing_objects", alter_existing_objects),
+        ("destructive_changes_require_opt_in", destructive_changes_require_opt_in),
+        ("check_detects_drift", check_detects_drift),
+        ("invalid_desired_sql_reports_the_file", invalid_desired_sql_reports_the_file),
+        ("unsupported_changes_are_rejected", unsupported_changes_are_rejected),
+        ("non_interactive_apply_requires_yes", non_interactive_apply_requires_yes),
+        ("history_is_recorded", history_is_recorded),
+        ("non_public_schemas", non_public_schemas),
+        ("unmanaged_objects_are_reported", unmanaged_objects_are_reported),
+        ("apply_rejects_a_stale_plan", apply_rejects_a_stale_plan),
+    ];
+    cases
+        .iter()
+        .map(|&(name, case)| {
+            let server = server.clone();
+            Trial::test(name, move || case(server.as_deref().expect("server")))
+        })
+        .collect()
+}
+
+fn ensure(cond: bool, msg: impl Into<String>) -> Result<(), Failed> {
+    if cond {
+        Ok(())
+    } else {
+        Err(msg.into().into())
+    }
+}
+
+fn tables(p: &Project) -> Vec<String> {
+    p.query_strings(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1",
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+
+fn init_scaffolds_a_working_project(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    std::fs::remove_file(p.path().join("ecliptra.toml"))?;
+    std::fs::remove_dir_all(p.path().join("schema"))?;
+
+    p.cmd().arg("init").assert().success();
+    ensure(p.path().join("ecliptra.toml").exists(), "config created")?;
+    ensure(p.path().join("schema/001_init.sql").exists(), "schema created")?;
+    // Running init again must not clobber files.
+    p.cmd().arg("init").assert().success().stderr(predicate::str::contains("skipping"));
+
+    p.cmd()
+        .env("DATABASE_URL", &p.url)
+        .arg("plan")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("+ create table public.users"));
+    p.cmd().env("DATABASE_URL", &p.url).args(["apply", "--yes"]).assert().success();
+    ensure(tables(&p) == ["users"], "users table created")
+}
+
+fn apply_creates_schema_and_check_reports_in_sync(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+
+    p.cmd().arg("check").assert().code(2);
+    p.cmd()
+        .args(["apply", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("create enum public.order_status"))
+        .stderr(predicate::str::contains("applied"));
+    ensure(tables(&p) == ["orders", "users"], "tables created")?;
+
+    p.cmd().arg("check").assert().success().stdout(predicate::str::contains("in sync"));
+    p.cmd().args(["apply", "--yes"]).assert().success().stdout(predicate::str::contains("No changes"));
+
+    // The created objects actually work.
+    p.exec(
+        "INSERT INTO users (email) VALUES ('a@example.com');
+            INSERT INTO orders (user_id, amount) SELECT id, 10 FROM users;",
+    );
+    let status = p.query_strings("SELECT status::text FROM orders");
+    ensure(status == ["new"], format!("enum default applied, got {status:?}"))
+}
+
+fn dry_run_and_plan_do_not_modify_the_database(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+
+    let (pid, out) = p.run_with_pid(&["apply", "--dry-run"]);
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(stdout(&out).contains("CREATE TABLE public.users"), stdout(&out))?;
+    p.cmd().arg("plan").assert().success();
+    ensure(tables(&p).is_empty(), "dry run must not create tables")?;
+    ensure(p.dev_databases_of(pid).is_empty(), "temporary dev database left behind")
+}
+
+fn plan_formats(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+
+    let out = p.cmd().args(["plan", "--format", "json"]).output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    ensure(json["changes"].as_u64() == Some(5), format!("5 changes expected: {json:#}"))?;
+    ensure(json["destructive"] == 0, "nothing destructive")?;
+    ensure(json["steps"][0]["change"]["kind"] == "create_enum", format!("{json:#}"))?;
+
+    let out = p.cmd().args(["plan", "--format", "sql"]).output()?;
+    let sql = stdout(&out);
+    ensure(sql.starts_with("-- ecliptra plan "), sql.clone())?;
+    // The SQL output is directly executable.
+    p.exec(&sql);
+    p.cmd().arg("check").assert().success();
+
+    p.cmd().args(["plan", "--exit-code"]).assert().code(0);
+    p.exec("DROP INDEX orders_user_id_idx");
+    p.cmd().args(["plan", "--exit-code"]).assert().code(2);
+    Ok(())
+}
+
+fn inspect_output_round_trips(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    let out = p.cmd().arg("inspect").output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let dump = stdout(&out);
+    ensure(dump.contains("CREATE TYPE public.order_status AS ENUM ('new', 'paid');"), dump.clone())?;
+    ensure(dump.contains("id serial NOT NULL"), dump.clone())?;
+
+    // The dump, used as the desired schema, describes exactly the current database.
+    p.schema(&dump);
+    p.cmd().arg("check").assert().success();
+
+    let out = p.cmd().args(["inspect", "--format", "json"]).output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    ensure(
+        json["schemas"]["public"]["tables"]["users"]["columns"][0]["identity"] == "Always",
+        format!("{json:#}"),
+    )
+}
+
+fn alter_existing_objects(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.exec("INSERT INTO users (email, name) VALUES ('a@example.com', 'A')");
+
+    let changed = BASE_SCHEMA
+        .replace("('new', 'paid')", "('new', 'paid', 'shipped')")
+        .replace(
+            "name       text,",
+            "name       varchar(100) NOT NULL DEFAULT '',\n    active boolean NOT NULL DEFAULT true,",
+        )
+        .replace("REFERENCES users (id)", "REFERENCES users (id) ON DELETE CASCADE")
+        .replace("note     varchar(200)", "note     text")
+        .replace(
+            "orders (user_id);",
+            "orders (user_id, status);\nCREATE INDEX users_created_at_idx ON users (created_at);",
+        );
+    p.schema(&changed);
+
+    let out = p.cmd().arg("plan").output()?;
+    let plan = stdout(&out);
+    for expected in [
+        "drop constraint orders_user_id_fkey on public.orders",
+        "drop index orders_user_id_idx on public.orders",
+        "add value 'shipped' to enum public.order_status",
+        "ALTER TYPE public.order_status ADD VALUE 'shipped' AFTER 'paid'",
+        "change type of public.users.name from text to character varying(100)",
+        "set public.users.name NOT NULL",
+        "add column public.users.active",
+        "change type of public.orders.note from character varying(200) to text",
+        "create index users_created_at_idx on public.users",
+        "add constraint orders_user_id_fkey on public.orders",
+    ] {
+        ensure(plan.contains(expected), format!("plan is missing {expected:?}:\n{plan}"))?;
+    }
+    ensure(!plan.contains("destructive"), format!("nothing destructive expected:\n{plan}"))?;
+
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.cmd().arg("check").assert().success();
+    let active = p.query_strings("SELECT active::text FROM users");
+    ensure(active == ["true"], format!("existing rows get the default: {active:?}"))
+}
+
+fn destructive_changes_require_opt_in(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    let start = BASE_SCHEMA.find("CREATE TABLE users").unwrap();
+    let end = BASE_SCHEMA.find("CREATE TABLE orders").unwrap();
+    let without_orders = BASE_SCHEMA[start..end].replace("    name       text,\n", "");
+    p.schema(&without_orders);
+
+    p.cmd()
+        .arg("plan")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("- drop table public.orders  [destructive]"))
+        .stdout(predicate::str::contains("- drop column public.users.name  [destructive]"))
+        .stdout(predicate::str::contains("- drop enum public.order_status  [destructive]"));
+    p.cmd()
+        .args(["apply", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--allow-destructive"));
+    ensure(tables(&p) == ["orders", "users"], "nothing dropped without opt-in")?;
+
+    p.cmd().args(["apply", "--yes", "--allow-destructive"]).assert().success();
+    ensure(tables(&p) == ["users"], "orders dropped")?;
+    p.cmd().arg("check").assert().success();
+
+    // The opt-in can also come from the config file.
+    p.schema("CREATE TABLE users (id bigint);");
+    p.write_config("[apply]\nallow_destructive = true\n");
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+fn check_detects_drift(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    p.exec("ALTER TABLE users ADD COLUMN hotfix text; DROP INDEX orders_user_id_idx");
+    p.cmd()
+        .arg("check")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("drop column public.users.hotfix"))
+        .stdout(predicate::str::contains("create index orders_user_id_idx"));
+    Ok(())
+}
+
+fn invalid_desired_sql_reports_the_file(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    std::fs::write(p.path().join("schema/01_ok.sql"), "CREATE TABLE a (id int);")?;
+    std::fs::write(p.path().join("schema/02_broken.sql"), "CREATE TABLE b (id intt);")?;
+    let (pid, out) = p.run_with_pid(&["plan"]);
+    ensure(!out.status.success(), "plan must fail")?;
+    ensure(stderr(&out).contains("02_broken.sql"), stderr(&out))?;
+    ensure(stderr(&out).contains("type \"intt\" does not exist"), stderr(&out))?;
+    ensure(p.dev_databases_of(pid).is_empty(), "temporary dev database left behind")
+}
+
+fn unsupported_changes_are_rejected(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.schema(&BASE_SCHEMA.replace("('new', 'paid')", "('paid', 'new')"));
+    p.cmd().arg("plan").assert().failure().stderr(predicate::str::contains("values can only be added"));
+    Ok(())
+}
+
+fn non_interactive_apply_requires_yes(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().arg("apply").assert().failure().stderr(predicate::str::contains("--yes"));
+    ensure(tables(&p).is_empty(), "nothing applied")
+}
+
+fn history_is_recorded(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.cmd().args(["apply", "--yes"]).assert().success(); // no-op: not recorded
+
+    let rows = p.query_strings(
+        "SELECT applied_by || ' ' || array_length(statements, 1) FROM ecliptra.schema_history ORDER BY id",
+    );
+    ensure(rows.len() == 1, format!("one history row expected: {rows:?}"))?;
+    ensure(rows[0].starts_with("ecliptra-cli/") && rows[0].ends_with(" 5"), format!("{rows:?}"))?;
+    // The history schema itself is never part of the managed schema.
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+fn non_public_schemas(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.write_config_with_schemas(&["app", "audit"], "");
+    p.schema(
+        "CREATE SCHEMA app;
+         CREATE SCHEMA audit;
+         CREATE TABLE app.\"Accounts\" (id int PRIMARY KEY, \"order\" int);
+         CREATE TABLE audit.log (id int, account_id int REFERENCES app.\"Accounts\" (id));
+         CREATE TABLE public.ignored (id int);",
+    );
+    p.cmd()
+        .args(["apply", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CREATE TABLE app.\"Accounts\""));
+    p.cmd().arg("check").assert().success();
+    ensure(tables(&p).is_empty(), "public is not managed")?;
+    let out = p.cmd().arg("inspect").output()?;
+    ensure(stdout(&out).contains("CREATE SCHEMA IF NOT EXISTS audit;"), stdout(&out))
+}
+
+fn unmanaged_objects_are_reported(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema("CREATE TABLE t (id int); CREATE VIEW v AS SELECT id FROM t;");
+    p.cmd().arg("plan").assert().success().stderr(predicate::str::contains("view public.v is not managed"));
+    Ok(())
+}
+
+/// Library-level: the plan is re-computed under the lock and must match the reviewed one.
+fn apply_rejects_a_stale_plan(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    let rt = tokio::runtime::Runtime::new()?;
+    let driver = PostgresDriver::new(&p.url, None)?;
+    let schemas = vec!["public".to_string()];
+    let sources = [SqlSource { name: "inline".into(), sql: "CREATE TABLE t (id int, v text);".into() }];
+    let (desired, reviewed) = rt.block_on(async {
+        let desired = driver.load_desired(&sources, &schemas).await?;
+        let reviewed = driver.plan(&desired, &schemas).await?;
+        Ok::<_, Error>((desired, reviewed))
+    })?;
+
+    p.exec("CREATE TABLE t (id int)"); // someone else changes the database meanwhile
+
+    rt.block_on(async {
+        let err = driver
+            .apply(&desired, &schemas, Some(&reviewed.fingerprint()), &ApplyOptions::default())
+            .await
+            .unwrap_err();
+        ensure(matches!(err, Error::PlanChanged { .. }), format!("{err}"))?;
+
+        let fresh = driver.plan(&desired, &schemas).await?;
+        driver.apply(&desired, &schemas, Some(&fresh.fingerprint()), &ApplyOptions::default()).await?;
+        ensure(driver.plan(&desired, &schemas).await?.is_empty(), "converged")
+    })
+}
