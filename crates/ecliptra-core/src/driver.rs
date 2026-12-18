@@ -2,6 +2,7 @@
 
 use crate::diff::Change;
 use crate::error::Result;
+use crate::migrate::{AppliedMigration, MigrationDir};
 use crate::model::Database;
 use crate::plan::Plan;
 use async_trait::async_trait;
@@ -50,6 +51,42 @@ pub struct ApplyReport {
     pub duration_ms: u128,
 }
 
+#[derive(Debug, Clone)]
+pub struct MigrateOptions {
+    /// Managed schemas, used to verify baselines before rebasing onto them.
+    pub schemas: Vec<String>,
+    /// Stop at this version (default: latest).
+    pub target: Option<u64>,
+    /// Refuse to run unless the plan computed under the lock has this fingerprint.
+    pub expected_fingerprint: Option<String>,
+    /// Compare the live schema with a baseline before recording it without executing it.
+    pub verify_baselines: bool,
+    pub lock_timeout: Duration,
+    pub applied_by: String,
+}
+
+impl Default for MigrateOptions {
+    fn default() -> Self {
+        Self {
+            schemas: vec!["public".into()],
+            target: None,
+            expected_fingerprint: None,
+            verify_baselines: true,
+            lock_timeout: Duration::from_secs(10),
+            applied_by: "ecliptra".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrateReport {
+    pub fingerprint: String,
+    pub executed: usize,
+    pub rebased: usize,
+    pub version: u64,
+    pub duration_ms: u128,
+}
+
 /// A database engine backend.
 ///
 /// Implementations are expected to be cheap to construct and to open connections lazily,
@@ -80,6 +117,16 @@ pub trait Driver: Send + Sync {
         expected_fingerprint: Option<&str>,
         opts: &ApplyOptions,
     ) -> Result<ApplyReport>;
+
+    /// Non-superseded rows of the migration history (empty if it does not exist yet).
+    async fn migration_history(&self) -> Result<Vec<AppliedMigration>>;
+
+    /// Applies pending versioned migrations (see [`crate::migrate`]).
+    ///
+    /// Must hold a lock for the whole run, re-plan under it, run every migration in its
+    /// own transaction together with its history row, and verify baselines (when asked)
+    /// before rebasing onto them.
+    async fn migrate(&self, dir: &MigrationDir, opts: &MigrateOptions) -> Result<MigrateReport>;
 
     /// Convenience: plan from the live database to `desired`.
     async fn plan(&self, desired: &Database, schemas: &[String]) -> Result<Plan> {

@@ -24,8 +24,10 @@ Plan 3f9c0a1d2b7e4c55: 3 change(s)
 `ecliptra` will be the schema engine behind a Kubernetes operator that manages schemas across
 a database fleet (for example sharded Postgres). That use case needs:
 
-- **Desired state, not a migration log.** Every shard converges to the same SQL definition,
-  whatever state it starts from. No per-shard migration history to reconcile.
+- **Desired state first.** Every shard converges to the same SQL definition, whatever state
+  it starts from. When you want reviewed, numbered migrations instead, they're generated from
+  that same definition, and old ones squash into a baseline so new shards don't replay years
+  of history.
 - **Safe, repeatable runs.** Applies are transactional and serialized with an advisory lock.
   The plan is recomputed under that lock and must match the one that was reviewed.
   Destructive changes need explicit opt-in.
@@ -60,6 +62,43 @@ ecliptra inspect       # print the current schema as SQL
 Edit the files in `schema/`, then run `plan` / `apply` again. A larger example lives in
 [`examples/basic`](examples/basic).
 
+## Versioned migrations and baselines
+
+To ship changes as reviewed, numbered SQL files instead of applying `schema/` directly:
+
+```sh
+ecliptra migrate new add_orders     # writes migrations/V0004__add_orders.sql: the diff
+                                    # between the existing migrations and schema/
+ecliptra migrate new backfill --empty   # blank file for hand-written SQL
+ecliptra migrate apply              # run pending migrations, one transaction each
+ecliptra migrate status             # applied / pending / rebased, per file
+```
+
+**Squash.** After many migrations, collapse them into one baseline snapshot:
+
+```console
+$ ecliptra migrate squash            # everything up to the latest version
+created migrations/B0042__baseline.sql
+removed V0001__init.sql
+...
+removed V0042__add_orders.sql
+```
+
+`migrate apply` recognizes the baseline on its own, so the same files and the same command
+work on every database:
+
+- **Empty database:** runs `B0042` instead of the 42 migrations it replaces, then anything
+  newer.
+- **Database already at version 42 or later:** doesn't run it. It checks that the live
+  schema matches the baseline, then records the baseline in its history table and marks the
+  older entries as superseded (the version is rebased). Drift blocks the rebase and lists the
+  differences.
+- **Database still below 42:** needs the old files. Squash with `--keep-files` while such
+  databases exist, and they catch up first, then rebase.
+
+Squash refuses (unless `--force`) when the snapshot would lose views, functions, triggers or
+seed data. Details: [docs/migrations.md](docs/migrations.md).
+
 ## Commands
 
 | Command | What it does |
@@ -69,12 +108,17 @@ Edit the files in `schema/`, then run `plan` / `apply` again. A larger example l
 | `plan [--format text\|sql\|json] [--exit-code]` (alias `diff`) | Dry run: show the changes needed. `--exit-code` returns 2 when there are changes. |
 | `apply [--dry-run] [-y] [--allow-destructive]` | Print the plan, ask for confirmation, apply. Non-interactive runs need `--yes`. |
 | `check` | CI / drift gate: exit `0` in sync, `2` drift, `1` error. |
+| `migrate new <name> [--empty]` | Generate the next numbered migration from `schema/`, or an empty one. |
+| `migrate apply [--dry-run] [-y] [--to N]` | Apply pending migrations; baselines run on empty databases and rebase existing ones. |
+| `migrate status` | Applied, pending, rebased and squashed migrations. |
+| `migrate squash [--to N] [--keep-files] [--force]` | Combine migrations up to N into one baseline `B<N>__baseline.sql`. |
 
 Global flags: `-c/--config`, `--url`, `--dev-url`, `--schema` (repeatable), `--src` (repeatable), `-v`.
 
 ## Docs
 
 - [Configuration](docs/configuration.md): `ecliptra.toml`, environment variables, TLS
+- [Versioned migrations](docs/migrations.md): `migrate new/apply/status/squash`, baselines and rebasing
 - [How it works](docs/how-it-works.md): planning, safety guarantees, what is managed, limitations
 - [Development](docs/development.md): repository layout, tests, adding a database engine, releasing
 

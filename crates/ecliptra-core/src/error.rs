@@ -23,6 +23,14 @@ pub enum Error {
     #[error("failed to load desired schema from {source_name}: {message}")]
     DesiredSchema { source_name: String, message: String },
 
+    /// Invalid migration directory, history or plan.
+    #[error("{0}")]
+    Migration(String),
+
+    /// A baseline cannot be recorded because the live schema differs from it.
+    #[error("cannot rebase onto baseline {baseline}: the live schema differs from it:\n  - {}\nfix the drift, or re-run with --no-verify-baseline", .differences.join("\n  - "))]
+    BaselineMismatch { baseline: String, differences: Vec<String> },
+
     /// Any error raised by the underlying database driver.
     #[error("{0}")]
     Driver(String),

@@ -28,7 +28,7 @@
 | What you reviewed is what runs | The plan is recomputed under the lock. If its fingerprint differs from the printed one, apply aborts. |
 | No accidental data loss | `DROP SCHEMA/TABLE/COLUMN/TYPE` steps are marked `[destructive]` and refused without `--allow-destructive` / `apply.allow_destructive`. |
 | Bounded blocking | `SET LOCAL lock_timeout` makes the apply fail instead of queueing behind long transactions forever. |
-| Audit trail | Each non-empty apply adds a row (time, who, version, fingerprint, statements, duration) to `ecliptra.schema_history`. |
+| Audit trail | Each non-empty apply adds a row (time, who, version, fingerprint, statements, duration) to `ecliptra.schema_history`. The versioned workflow records migrations in `ecliptra.migration_history` ([details](migrations.md)). |
 
 Changes that cannot be expressed safely fail at plan time and nothing is applied. Examples:
 removing or reordering enum values, converting between `serial` and plain columns, changing

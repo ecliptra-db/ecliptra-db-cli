@@ -1,4 +1,5 @@
 mod config;
+mod migrate_cmd;
 mod output;
 
 use anyhow::{bail, Context, Result};
@@ -82,6 +83,11 @@ enum Command {
     },
     /// Exit 0 when the database matches the desired schema, 2 otherwise
     Check,
+    /// Versioned migrations: generate, apply, squash into baselines
+    Migrate {
+        #[command(subcommand)]
+        command: migrate_cmd::MigrateCommand,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -133,6 +139,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Command::Init { .. } => unreachable!(),
+        Command::Migrate { command } => migrate_cmd::run(command, driver.as_ref(), &cfg).await,
         Command::Inspect { format } => {
             let db = driver.inspect(&cfg.schemas).await?;
             match format {
@@ -199,12 +206,7 @@ async fn compute_plan(
     driver: &dyn Driver,
     cfg: &Config,
 ) -> Result<(ecliptra_core::Database, ecliptra_core::Plan)> {
-    let mut sources = Vec::new();
-    for path in config::collect_sql_files(&cfg.paths)? {
-        let sql = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        sources.push(SqlSource { name: path.display().to_string(), sql });
-    }
-    let desired = driver.load_desired(&sources, &cfg.schemas).await?;
+    let desired = driver.load_desired(&read_sources(cfg)?, &cfg.schemas).await?;
     for obj in &desired.unmanaged {
         eprintln!("{} {obj} is not managed by ecliptra yet and will be ignored", output::warn_label());
     }
@@ -212,7 +214,17 @@ async fn compute_plan(
     Ok((desired, plan))
 }
 
-fn confirm(n: usize) -> Result<bool> {
+/// Reads the desired-schema SQL files.
+pub(crate) fn read_sources(cfg: &Config) -> Result<Vec<SqlSource>> {
+    let mut sources = Vec::new();
+    for path in config::collect_sql_files(&cfg.paths)? {
+        let sql = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        sources.push(SqlSource { name: path.display().to_string(), sql });
+    }
+    Ok(sources)
+}
+
+pub(crate) fn confirm(n: usize) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail!("refusing to apply without confirmation in a non-interactive session; pass --yes");
     }
@@ -240,6 +252,11 @@ paths = ["schema"]
 [apply]
 allow_destructive = false
 lock_timeout = "10s"
+
+# Only used by `ecliptra migrate …` (versioned workflow).
+[migrations]
+dir = "migrations"
+version_format = "sequence"   # or "timestamp" (YYYYMMDDHHMMSS)
 "#;
 
 const SCHEMA_TEMPLATE: &str = r#"-- Desired state of the database. Edit, then run `ecliptra plan`.

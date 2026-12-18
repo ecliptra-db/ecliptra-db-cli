@@ -1,3 +1,4 @@
+#![allow(dead_code)] // shared by several test binaries, each using a subset
 //! Test fixtures: a Postgres server (container or external) and per-test databases/projects.
 
 use assert_cmd::Command;
@@ -79,6 +80,33 @@ impl Project {
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("schema.sql"), sql).unwrap();
+    }
+
+    /// Writes `migrations/<file_name>`.
+    pub fn migration(&self, file_name: &str, sql: &str) {
+        let dir = self.dir.path().join("migrations");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name), sql).unwrap();
+    }
+
+    /// Sorted file names in `migrations/`.
+    pub fn migration_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("migrations"))
+            .map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    pub fn read_migration(&self, file_name: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join("migrations").join(file_name)).unwrap()
+    }
+
+    /// `ecliptra` in this project directory but against another database.
+    pub fn cmd_on(&self, other: &Project) -> Command {
+        let mut c = self.cmd();
+        c.env("TEST_DATABASE_URL", &other.url);
+        c
     }
 
     pub fn path(&self) -> &Path {
