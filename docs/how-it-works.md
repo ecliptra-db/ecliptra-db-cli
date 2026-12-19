@@ -26,6 +26,7 @@
 | All or nothing | The whole plan runs in a single transaction (Postgres has transactional DDL). |
 | One applier at a time | `pg_advisory_xact_lock` on a fixed key. Concurrent runs (CI, operator replicas) queue up to `lock_timeout`, then fail. |
 | What you reviewed is what runs | The plan is recomputed under the lock. If its fingerprint differs from the printed one, apply aborts. |
+| Risky changes are flagged | Every plan is [analyzed](analysis.md) for destructive, locking and breaking changes. With `--analysis fail` they stop `apply` (exit code 3). |
 | No accidental data loss | `DROP SCHEMA/TABLE/COLUMN/TYPE` steps are marked `[destructive]` and refused without `--allow-destructive` / `apply.allow_destructive`. |
 | Bounded blocking | `SET LOCAL lock_timeout` makes the apply fail instead of queueing behind long transactions forever. |
 | Audit trail | Each non-empty apply adds a row (time, who, version, fingerprint, statements, duration) to `ecliptra.schema_history`. The versioned workflow records migrations in `ecliptra.migration_history` ([details](migrations.md)). |
@@ -59,7 +60,8 @@ Other things to know:
 - Column order of existing tables is not enforced. New columns are appended.
 - Type changes use `ALTER COLUMN … TYPE … USING col::type`, which rewrites the table and takes
   an `ACCESS EXCLUSIVE` lock. Indexes are built with plain `CREATE INDEX`, not
-  `CONCURRENTLY`. On big tables, plan carefully.
+  `CONCURRENTLY`. The [plan analysis](analysis.md) flags these on existing tables and shows
+  the online alternative to run by hand first.
 - A new enum value can't be used as a default in the same apply (a Postgres restriction).
   Apply it in two steps.
 - `sslmode=verify-ca` behaves like `verify-full` (the hostname is checked too).

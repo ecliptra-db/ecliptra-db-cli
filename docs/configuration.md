@@ -19,6 +19,16 @@ allow_destructive = false        # allow DROP of schemas, tables, columns, types
 lock_timeout = "10s"             # ms | s | m; applies to table locks and the ecliptra lock
 history_schema = "ecliptra"      # where the history tables live; must not be managed
 
+[analysis]                       # plan analysis, see analysis.md
+mode = "warn"                    # off | warn | fail
+fail_on = "high"                 # in fail mode: low | medium | high | critical
+# [analysis.rules]               # per rule: "off" or a severity
+# L002 = "medium"
+# [[analysis.ignore]]            # silence a rule on matching objects; reason is required
+# rule = "D003"
+# object = "public.users.legacy_*"
+# reason = "retired in RFC-12"
+
 [migrations]                     # versioned workflow (`ecliptra migrate …`)
 dir = "migrations"
 version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYMMDDHHMMSS, UTC)
@@ -35,7 +45,9 @@ version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYM
 | `--dev-url` | `ECLIPTRA_DEV_URL` | `database.dev_url` |
 | `--schema` (repeatable) | – | `database.schemas` |
 | `--src` (repeatable) | – | `schema.paths` |
-| `--allow-destructive` (apply) | – | `apply.allow_destructive` |
+| `--allow-destructive` (apply, plan) | – | `apply.allow_destructive` |
+| `--analysis` (plan, apply, check) | `ECLIPTRA_ANALYSIS` | `analysis.mode` |
+| `--fail-on` (plan, apply, check) | `ECLIPTRA_FAIL_ON` | `analysis.fail_on` |
 | `-v` / `-vv` | `ECLIPTRA_LOG` (e.g. `debug`) | – |
 
 String values may reference the environment: `${VAR}` fails if `VAR` is unset,

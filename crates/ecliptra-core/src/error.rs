@@ -31,6 +31,10 @@ pub enum Error {
     #[error("cannot rebase onto baseline {baseline}: the live schema differs from it:\n  - {}\nfix the drift, or re-run with --no-verify-baseline", .differences.join("\n  - "))]
     BaselineMismatch { baseline: String, differences: Vec<String> },
 
+    /// Invalid analysis configuration.
+    #[error("invalid analysis configuration:\n  - {}", .0.join("\n  - "))]
+    Analysis(Vec<String>),
+
     /// Any error raised by the underlying database driver.
     #[error("{0}")]
     Driver(String),

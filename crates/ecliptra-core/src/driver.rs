@@ -130,7 +130,14 @@ pub trait Driver: Send + Sync {
 
     /// Convenience: plan from the live database to `desired`.
     async fn plan(&self, desired: &Database, schemas: &[String]) -> Result<Plan> {
+        Ok(self.plan_with_current(desired, schemas).await?.1)
+    }
+
+    /// Like [`Driver::plan`], but also returns the live schema the plan starts from,
+    /// which [`crate::analyze::analyze`] needs.
+    async fn plan_with_current(&self, desired: &Database, schemas: &[String]) -> Result<(Database, Plan)> {
         let current = self.inspect(schemas).await?;
-        crate::plan::build_plan(self.dialect(), &current, desired)
+        let plan = crate::plan::build_plan(self.dialect(), &current, desired)?;
+        Ok((current, plan))
     }
 }

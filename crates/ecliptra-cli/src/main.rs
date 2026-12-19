@@ -1,3 +1,4 @@
+mod analysis;
 mod config;
 mod migrate_cmd;
 mod output;
@@ -13,6 +14,8 @@ use std::process::ExitCode;
 
 /// Exit code used by `check` (and `plan --exit-code`) when the database differs from the desired schema.
 const EXIT_DRIFT: u8 = 2;
+/// Exit code used when the plan analysis fails (mode `fail`). Takes precedence over [`EXIT_DRIFT`].
+const EXIT_ANALYSIS: u8 = 3;
 
 #[derive(Parser)]
 #[command(name = "ecliptra", version, about = "Declarative database schema management", long_about = None)]
@@ -66,6 +69,11 @@ enum Command {
         /// Exit with code 2 when there are changes
         #[arg(long)]
         exit_code: bool,
+        /// Analyze as `apply --allow-destructive` would: drops don't fail the analysis
+        #[arg(long)]
+        allow_destructive: bool,
+        #[command(flatten)]
+        analysis: analysis::AnalysisArgs,
     },
     /// Apply the desired schema to the database
     Apply {
@@ -80,9 +88,14 @@ enum Command {
         allow_destructive: bool,
         #[arg(long, value_enum, default_value_t = PlanFormat::Text)]
         format: PlanFormat,
+        #[command(flatten)]
+        analysis: analysis::AnalysisArgs,
     },
-    /// Exit 0 when the database matches the desired schema, 2 otherwise
-    Check,
+    /// Exit 0 when the database matches the desired schema, 2 otherwise (3 if the analysis fails)
+    Check {
+        #[command(flatten)]
+        analysis: analysis::AnalysisArgs,
+    },
     /// Versioned migrations: generate, apply, squash into baselines
     Migrate {
         #[command(subcommand)]
@@ -148,28 +161,47 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Plan { format, exit_code } => {
-            let (_, plan) = compute_plan(driver.as_ref(), &cfg).await?;
-            output::print_plan(&plan, format);
-            Ok(if exit_code && !plan.is_empty() { ExitCode::from(EXIT_DRIFT) } else { ExitCode::SUCCESS })
-        }
-        Command::Check => {
-            let (_, plan) = compute_plan(driver.as_ref(), &cfg).await?;
-            if plan.is_empty() {
-                println!("in sync: the database matches the desired schema");
-                Ok(ExitCode::SUCCESS)
-            } else {
-                output::print_plan(&plan, PlanFormat::Text);
-                Ok(ExitCode::from(EXIT_DRIFT))
+        Command::Plan { format, exit_code, allow_destructive, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+            let outcome = computed.analyze(&cfg, &analysis, allow_destructive || cfg.allow_destructive);
+            output::print_plan(&computed.plan, format, outcome.as_ref());
+            if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+                output::print_analysis_failure(a);
+                return Ok(ExitCode::from(EXIT_ANALYSIS));
             }
+            Ok(if exit_code && !computed.plan.is_empty() {
+                ExitCode::from(EXIT_DRIFT)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
-        Command::Apply { dry_run, yes, allow_destructive, format } => {
-            let (desired, plan) = compute_plan(driver.as_ref(), &cfg).await?;
-            output::print_plan(&plan, format);
+        Command::Check { analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+            if computed.plan.is_empty() {
+                println!("in sync: the database matches the desired schema");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let outcome = computed.analyze(&cfg, &analysis, cfg.allow_destructive);
+            output::print_plan(&computed.plan, PlanFormat::Text, outcome.as_ref());
+            if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+                output::print_analysis_failure(a);
+                return Ok(ExitCode::from(EXIT_ANALYSIS));
+            }
+            Ok(ExitCode::from(EXIT_DRIFT))
+        }
+        Command::Apply { dry_run, yes, allow_destructive, format, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+            let allow_destructive = allow_destructive || cfg.allow_destructive;
+            let outcome = computed.analyze(&cfg, &analysis, allow_destructive);
+            let plan = &computed.plan;
+            output::print_plan(plan, format, outcome.as_ref());
+            if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+                output::print_analysis_failure(a);
+                return Ok(ExitCode::from(EXIT_ANALYSIS));
+            }
             if plan.is_empty() || dry_run {
                 return Ok(ExitCode::SUCCESS);
             }
-            let allow_destructive = allow_destructive || cfg.allow_destructive;
             plan.ensure_allowed(allow_destructive)?;
             if !yes && !confirm(plan.steps.len())? {
                 eprintln!("aborted");
@@ -180,7 +212,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 lock_timeout: cfg.lock_timeout,
                 applied_by: format!("ecliptra-cli/{}", env!("CARGO_PKG_VERSION")),
             };
-            let report = driver.apply(&desired, &cfg.schemas, Some(&plan.fingerprint()), &opts).await?;
+            let report =
+                driver.apply(&computed.desired, &cfg.schemas, Some(&plan.fingerprint()), &opts).await?;
             eprintln!(
                 "{} applied {} statement(s) in {} ms (plan {})",
                 output::ok_label(),
@@ -202,16 +235,31 @@ fn make_driver(cfg: &Config) -> Result<Box<dyn Driver>> {
     }
 }
 
-async fn compute_plan(
-    driver: &dyn Driver,
-    cfg: &Config,
-) -> Result<(ecliptra_core::Database, ecliptra_core::Plan)> {
+/// A plan together with the schemas it goes between.
+struct Computed {
+    current: ecliptra_core::Database,
+    desired: ecliptra_core::Database,
+    plan: ecliptra_core::Plan,
+}
+
+impl Computed {
+    fn analyze(
+        &self,
+        cfg: &Config,
+        args: &analysis::AnalysisArgs,
+        allow_destructive: bool,
+    ) -> Option<analysis::Outcome> {
+        analysis::run(cfg, args, allow_destructive, &self.current, &self.desired, &self.plan)
+    }
+}
+
+async fn compute_plan(driver: &dyn Driver, cfg: &Config) -> Result<Computed> {
     let desired = driver.load_desired(&read_sources(cfg)?, &cfg.schemas).await?;
     for obj in &desired.unmanaged {
         eprintln!("{} {obj} is not managed by ecliptra yet and will be ignored", output::warn_label());
     }
-    let plan = driver.plan(&desired, &cfg.schemas).await?;
-    Ok((desired, plan))
+    let (current, plan) = driver.plan_with_current(&desired, &cfg.schemas).await?;
+    Ok(Computed { current, desired, plan })
 }
 
 /// Reads the desired-schema SQL files.
@@ -252,6 +300,11 @@ paths = ["schema"]
 [apply]
 allow_destructive = false
 lock_timeout = "10s"
+
+# Checks every plan for destructive, locking and unoptimized changes. See docs/analysis.md.
+[analysis]
+mode = "warn"      # off | warn | fail
+fail_on = "high"   # in fail mode: low | medium | high | critical
 
 # Only used by `ecliptra migrate …` (versioned workflow).
 [migrations]

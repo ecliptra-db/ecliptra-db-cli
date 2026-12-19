@@ -1,7 +1,9 @@
 //! `ecliptra.toml` loading, environment interpolation and CLI overrides.
 
 use anyhow::{bail, Context, Result};
+use ecliptra_core::analyze::{AnalysisConfig, Ignore, RuleSetting, Severity};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +20,51 @@ pub struct FileConfig {
     pub apply: ApplySection,
     #[serde(default)]
     pub migrations: MigrationsSection,
+    #[serde(default)]
+    pub analysis: AnalysisSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisSection {
+    pub mode: Option<AnalysisMode>,
+    pub fail_on: Option<String>,
+    /// Rule ID -> "off" or a severity.
+    #[serde(default)]
+    pub rules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ignore: Vec<IgnoreEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IgnoreEntry {
+    pub rule: String,
+    pub object: String,
+    pub reason: String,
+}
+
+/// What to do with the findings of the plan analysis.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisMode {
+    /// Don't analyze.
+    Off,
+    /// Print the findings.
+    #[default]
+    Warn,
+    /// Print the findings and fail on those at or above the threshold.
+    Fail,
+}
+
+impl AnalysisMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnalysisMode::Off => "off",
+            AnalysisMode::Warn => "warn",
+            AnalysisMode::Fail => "fail",
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -84,6 +131,10 @@ pub struct Config {
     pub history_schema: String,
     pub migrations_dir: PathBuf,
     pub version_format: VersionFormat,
+    pub analysis_mode: AnalysisMode,
+    pub fail_on: Severity,
+    /// Rule overrides and ignores. `allow_destructive` is set per command.
+    pub analysis: AnalysisConfig,
 }
 
 impl Config {
@@ -146,6 +197,12 @@ impl Config {
             bail!("apply.history_schema ({history_schema}) must not be one of the managed schemas");
         }
 
+        let analysis = resolve_analysis(&file.analysis)?;
+        let fail_on = match &file.analysis.fail_on {
+            Some(s) => s.parse().map_err(anyhow::Error::msg).context("analysis.fail_on")?,
+            None => Severity::High,
+        };
+
         Ok(Self {
             driver,
             url,
@@ -158,8 +215,34 @@ impl Config {
             history_schema,
             migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
             version_format: file.migrations.version_format.unwrap_or_default(),
+            analysis_mode: file.analysis.mode.unwrap_or_default(),
+            fail_on,
+            analysis,
         })
     }
+}
+
+fn resolve_analysis(section: &AnalysisSection) -> Result<AnalysisConfig> {
+    let mut rules = BTreeMap::new();
+    for (id, setting) in &section.rules {
+        let setting: RuleSetting =
+            setting.parse().map_err(anyhow::Error::msg).with_context(|| format!("analysis.rules.{id}"))?;
+        rules.insert(id.to_ascii_uppercase(), setting);
+    }
+    let mut ignore = Vec::new();
+    for entry in &section.ignore {
+        if entry.reason.trim().is_empty() {
+            bail!("analysis.ignore: the entry for rule {} on {:?} needs a reason", entry.rule, entry.object);
+        }
+        ignore.push(Ignore {
+            rule: entry.rule.to_ascii_uppercase(),
+            object: entry.object.clone(),
+            reason: entry.reason.clone(),
+        });
+    }
+    let cfg = AnalysisConfig { rules, ignore, allow_destructive: false };
+    cfg.validate()?;
+    Ok(cfg)
 }
 
 fn read_file(path: &Path) -> Result<FileConfig> {
@@ -298,6 +381,59 @@ mod tests {
         assert_eq!(cfg.lock_timeout, Duration::from_secs(3));
         assert_eq!(cfg.migrations_dir, PathBuf::from("conf/db/migrations"));
         assert_eq!(cfg.version_format, VersionFormat::Timestamp);
+    }
+
+    fn analysis_config(toml_text: &str) -> Result<Config> {
+        let file: FileConfig =
+            toml::from_str(&format!("[database]\nurl = \"postgres://x/db\"\n{toml_text}"))?;
+        Config::resolve(file, Path::new(""), Overrides::default())
+    }
+
+    #[test]
+    fn analysis_defaults() {
+        let cfg = analysis_config("").unwrap();
+        assert_eq!(cfg.analysis_mode, AnalysisMode::Warn);
+        assert_eq!(cfg.fail_on, Severity::High);
+        assert!(cfg.analysis.rules.is_empty() && cfg.analysis.ignore.is_empty());
+    }
+
+    #[test]
+    fn analysis_section() {
+        let cfg = analysis_config(
+            r#"
+            [analysis]
+            mode = "fail"
+            fail_on = "medium"
+            [analysis.rules]
+            l002 = "low"
+            P005 = "off"
+            [[analysis.ignore]]
+            rule = "D003"
+            object = "public.users.legacy_*"
+            reason = "retired"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.analysis_mode, AnalysisMode::Fail);
+        assert_eq!(cfg.fail_on, Severity::Medium);
+        assert_eq!(cfg.analysis.rules["L002"], RuleSetting::Severity(Severity::Low));
+        assert_eq!(cfg.analysis.rules["P005"], RuleSetting::Off);
+        assert_eq!(cfg.analysis.ignore[0].object, "public.users.legacy_*");
+    }
+
+    #[test]
+    fn invalid_analysis_settings_are_rejected() {
+        for bad in [
+            "[analysis]\nmode = \"strict\"",
+            "[analysis]\nfail_on = \"urgent\"",
+            "[analysis.rules]\nX123 = \"off\"",
+            "[analysis.rules]\nL002 = \"sometimes\"",
+            "[[analysis.ignore]]\nrule = \"D003\"\nobject = \"*\"",
+            "[[analysis.ignore]]\nrule = \"D003\"\nobject = \"*\"\nreason = \" \"",
+            "[[analysis.ignore]]\nrule = \"Q1\"\nobject = \"*\"\nreason = \"x\"",
+        ] {
+            assert!(analysis_config(bad).is_err(), "accepted: {bad}");
+        }
     }
 
     #[test]

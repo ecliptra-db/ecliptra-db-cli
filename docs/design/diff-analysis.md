@@ -1,6 +1,6 @@
 # Design: diff analysis (destructive and unoptimized changes)
 
-Status: proposal · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phase 1 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -66,7 +66,7 @@ Severities are defaults; each can be changed in config (§7).
 | L002 | non-concurrent-index | `CreateIndex` on a table that **already exists** | high | Plain `CREATE INDEX` blocks writes for the whole build. Ecliptra applies inside one transaction, so `CONCURRENTLY` isn't possible there. Hint: build it with `CREATE INDEX CONCURRENTLY` by hand first; ecliptra will then see it as in sync. |
 | L003 | set-not-null-scan | `SetNotNull` on an existing column | high | Full table scan under `ACCESS EXCLUSIVE`. Can also fail (see C001). Hint: `CHECK (col IS NOT NULL) NOT VALID` → `VALIDATE` → `SET NOT NULL`. |
 | L004 | validating-constraint | `AddConstraint` of kind FK / check on an existing table | high | Validated in the same statement, which scans the table (both tables for an FK) while holding locks. Hint: `NOT VALID` + `VALIDATE CONSTRAINT`. |
-| L005 | unique-without-index | `AddConstraint` PK / unique / exclusion on an existing table | high | Builds the index under lock. Hint: `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT … USING INDEX`. |
+| L005 | index-backed-constraint | `AddConstraint` PK / unique / exclusion on an existing table | high | Builds the index under lock. Hint: `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT … USING INDEX`. |
 | L006 | volatile-default-rewrite | `AddColumn` with a **volatile** default (`random()`, `gen_random_uuid()`, `clock_timestamp()`, `nextval` on a non-serial, …) | high | Non-volatile defaults are fast on PG 11+. Volatile ones rewrite the table. The dialect decides. |
 | L007 | add-identity-or-serial | `AddColumn` with identity or serial on an existing table | high | Rewrites the table to fill values. |
 | L008 | index-replace-window | `DropIndex` + `CreateIndex` of the same name in one plan | medium | The old index is gone while the new one builds. |
@@ -75,7 +75,7 @@ Severities are defaults; each can be changed in config (§7).
 
 | ID | Name | Change | Default | Notes |
 |---|---|---|---|---|
-| C001 | not-null-may-fail | `SetNotNull`, or `AddColumn` with `NOT NULL` and no default, on an existing table | high | Fails if any row has NULL or the table isn't empty. |
+| C001 | not-null-without-default | `AddColumn` with `NOT NULL` and no default (not identity, serial or generated) on an existing table | high | Fails if the table has any rows. The failure risk of `SetNotNull` is part of L003, so one change gives one finding. |
 | C002 | drop-default | `DropDefault` | medium | Inserts that relied on the default now fail or store NULL. |
 | C003 | drop-constraint | `DropConstraint` PK / unique / FK / check that isn't re-added | medium | Integrity is lost silently. Not reported when the constraint is dropped and re-added (a changed definition); L004/L005 cover that. |
 | C004 | enum-value-same-tx | `AddEnumValue` and the new value is used by a default or check in the same plan | medium | Postgres refuses it: the value can't be used in the transaction that adds it. Today this fails at apply time. |
@@ -297,14 +297,23 @@ silently do nothing.
   leaves the database unchanged. Config `rules`/`ignore` take effect.
 - **Docs test:** every rule is documented (§8).
 
-## 11. Open questions
+## 11. Decisions
 
-1. Should the default mode be `warn` (no breaking change for current users) or `fail` with
-   `fail_on = "critical"`? Proposed: `warn` now, and reconsider for 1.0.
-2. Exit code 3 for analysis failures: is it OK to reserve it, or should all failures
-   share 1?
-3. Should `--allow-destructive` also lower D001–D004 below the fail threshold, so one
-   opt-in covers both gates? Proposed: yes. Otherwise users have to opt in twice for the
-   same intent.
-4. Do the operator crates need analysis in the library API from phase 1? (The design
-   already supports it, because `analyze` lives in core.)
+1. Default mode: `warn`.
+2. Analysis failures exit with code **3**, which takes precedence over 2.
+3. `--allow-destructive` (and `apply.allow_destructive`) covers D001–D004: they are printed,
+   marked `allowed`, and never fail the analysis. `plan` accepts `--allow-destructive` so CI
+   can check a plan the way `apply` will run it.
+4. The library API is available from phase 1 (`ecliptra_core::analyze`,
+   `Driver::plan_with_current`).
+
+## 12. Phase 1 as built
+
+Rules: D001–D004, L002–L005, C001–C003, C006, P005. Differences from the plan above:
+
+- C001 covers only new `NOT NULL` columns without a default (see the table in §4).
+- L004 skips constraints whose definition is already `NOT VALID`.
+- The documentation test checks for a `### <ID> <name>` heading per rule in
+  `docs/analysis.md`; a second test checks IDs are unique and their prefix matches the category.
+- Not yet built: the `analyze` and `rules` commands, `migrate` integration, the dialect hook
+  and the rules that need it (phases 2 and 3).
