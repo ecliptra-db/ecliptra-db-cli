@@ -1,6 +1,6 @@
 # Design: diff analysis (destructive and unoptimized changes)
 
-Status: phases 1 and 2 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phases 1 to 3 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -339,4 +339,26 @@ Rules: D005, L001, L006, L007, L008, C004, C005, C007, P001–P004, and the `ana
   via `pg_relation_filenode` before and after, truncation of explicit casts, and the
   enum-value error.
 
-Not yet built: `migrate` integration (phase 3) and severity based on table size (phase 4).
+## 14. Phase 3 as built
+
+`migrate new` annotates and gates the migration it generates; `migrate apply` analyzes each
+pending versioned migration by replay-diff. Differences from the plan above:
+
+- **Renames.** A replay-diff would see a hand-written `RENAME` as drop + create and report
+  critical data loss. A fourth dialect method, `apply_renames(sql, db)`, finds `RENAME`
+  statements (tables, columns, constraints, indexes) with a small tokenizer and rewrites the
+  "before" schema, including the index and foreign key definitions that mention the old
+  names. Schema, type and enum value renames are not handled.
+- **What "existing" means.** For `apply`, lock and data rules consider only tables the live
+  database has, followed through the renames of the earlier pending migrations. Tables
+  created earlier in the same run are empty. For `new`, the replayed migrations stand for
+  production.
+- **Unanalyzable files** (the declarative diff refuses the change, or the replay fails) are a
+  warning, not a failure.
+- `migrate new` and `migrate apply` take `--allow-destructive`. On `migrate apply` it only
+  affects the analysis, because versioned migrations have no destructive gate.
+- Baselines and rebases are not analyzed.
+- In JSON, migration findings carry `change` (the derived change's description) instead of
+  `step`, since the derived plan isn't printed.
+
+Not yet built: severity based on table size (phase 4).

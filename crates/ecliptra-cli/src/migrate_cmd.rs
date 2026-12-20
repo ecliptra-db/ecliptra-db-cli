@@ -1,7 +1,9 @@
 //! `ecliptra migrate …`: the versioned-migrations workflow.
 
+use crate::analysis::{self, AnalysisArgs, Input};
 use crate::config::{Config, VersionFormat};
-use crate::{confirm, output, PlanFormat};
+use crate::migrate_analysis::{self, MigrationAnalysis};
+use crate::{confirm, output, PlanFormat, EXIT_ANALYSIS};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use ecliptra_core::migrate::{self, MigrationKind, MigrationStep};
@@ -20,6 +22,11 @@ pub enum MigrateCommand {
         /// Create an empty migration to write by hand
         #[arg(long)]
         empty: bool,
+        /// Drops don't fail the analysis
+        #[arg(long)]
+        allow_destructive: bool,
+        #[command(flatten)]
+        analysis: AnalysisArgs,
     },
     /// Show applied, pending and squashed migrations
     Status {
@@ -43,6 +50,11 @@ pub enum MigrateCommand {
         no_verify_baseline: bool,
         #[arg(long, value_enum, default_value_t = PlanFormat::Text)]
         format: PlanFormat,
+        /// Drops don't fail the analysis
+        #[arg(long)]
+        allow_destructive: bool,
+        #[command(flatten)]
+        analysis: AnalysisArgs,
     },
     /// Combine all migrations up to a version into one baseline (B<version>__<name>.sql)
     Squash {
@@ -69,10 +81,28 @@ pub enum StatusFormat {
 
 pub async fn run(cmd: MigrateCommand, driver: &dyn Driver, cfg: &Config) -> Result<ExitCode> {
     match cmd {
-        MigrateCommand::New { name, empty } => new(driver, cfg, &name, empty).await,
+        MigrateCommand::New { name, empty, allow_destructive, analysis } => {
+            new(driver, cfg, &name, empty, &analysis, allow_destructive || cfg.allow_destructive).await
+        }
         MigrateCommand::Status { format } => status(driver, cfg, format).await,
-        MigrateCommand::Apply { dry_run, yes, to, no_verify_baseline, format } => {
-            apply(driver, cfg, dry_run, yes, to, !no_verify_baseline, format).await
+        MigrateCommand::Apply {
+            dry_run,
+            yes,
+            to,
+            no_verify_baseline,
+            format,
+            allow_destructive,
+            analysis,
+        } => {
+            let opts = ApplyArgs {
+                dry_run,
+                yes,
+                to,
+                verify_baselines: !no_verify_baseline,
+                format,
+                allow_destructive: allow_destructive || cfg.allow_destructive,
+            };
+            apply(driver, cfg, opts, &analysis).await
         }
         MigrateCommand::Squash { to, name, keep_files, force } => {
             squash(driver, cfg, to, &name, keep_files, force).await
@@ -150,7 +180,14 @@ fn utc_timestamp_version(t: SystemTime) -> u64 {
     format!("{year:04}{month:02}{day:02}{h:02}{m:02}{s:02}").parse().unwrap()
 }
 
-async fn new(driver: &dyn Driver, cfg: &Config, name: &str, empty: bool) -> Result<ExitCode> {
+async fn new(
+    driver: &dyn Driver,
+    cfg: &Config,
+    name: &str,
+    empty: bool,
+    args: &AnalysisArgs,
+    allow_destructive: bool,
+) -> Result<ExitCode> {
     let name = sanitize(name)?;
     let dir = load_dir(&cfg.migrations_dir)?;
     let version = next_version(&dir, cfg.version_format)?;
@@ -170,18 +207,46 @@ async fn new(driver: &dyn Driver, cfg: &Config, name: &str, empty: bool) -> Resu
             println!("No changes: the migrations already produce the desired schema. Use --empty for a manual migration.");
             return Ok(ExitCode::SUCCESS);
         }
+        let outcome = analysis::run(
+            cfg,
+            args,
+            cfg.analysis_mode,
+            allow_destructive,
+            Input { dialect: driver.dialect(), current: &migrated, desired: &desired, plan: &plan },
+        );
+        if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+            output::print_findings_titled(a, "Analysis", false);
+            output::print_analysis_failure(a);
+            eprintln!("{} {file_name} was not written", output::error_label());
+            return Ok(ExitCode::from(EXIT_ANALYSIS));
+        }
         content.push_str("-- Generated from the desired schema. Review before committing.\n");
-        for step in &plan.steps {
+        for (i, step) in plan.steps.iter().enumerate() {
             content.push('\n');
             if step.destructive {
                 content.push_str(&format!("-- WARNING destructive: {}\n", step.description));
             } else {
                 content.push_str(&format!("-- {}\n", step.description));
             }
+            for f in outcome.iter().flat_map(|a| a.report.for_step(i)) {
+                content.push_str(&output::finding_comment(f));
+                content.push('\n');
+                if let Some(hint) = &f.hint {
+                    content.push_str(&format!("--   hint: {hint}\n"));
+                }
+            }
             for stmt in &step.statements {
                 content.push_str(&format!("{stmt};\n"));
             }
         }
+        std::fs::create_dir_all(&cfg.migrations_dir)?;
+        let path = cfg.migrations_dir.join(&file_name);
+        std::fs::write(&path, content)?;
+        println!("created {}\n", path.display());
+        if let Some(a) = &outcome {
+            output::print_findings_titled(a, "Analysis", false);
+        }
+        return Ok(ExitCode::SUCCESS);
     } else {
         if !empty {
             eprintln!("{} no desired schema found; creating an empty migration", output::warn_label());
@@ -225,19 +290,27 @@ async fn status(driver: &dyn Driver, cfg: &Config, format: StatusFormat) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
-async fn apply(
-    driver: &dyn Driver,
-    cfg: &Config,
+struct ApplyArgs {
     dry_run: bool,
     yes: bool,
     to: Option<u64>,
     verify_baselines: bool,
     format: PlanFormat,
-) -> Result<ExitCode> {
+    allow_destructive: bool,
+}
+
+async fn apply(driver: &dyn Driver, cfg: &Config, opts: ApplyArgs, args: &AnalysisArgs) -> Result<ExitCode> {
+    let ApplyArgs { dry_run, yes, to, verify_baselines, format, allow_destructive } = opts;
     let dir = load_dir(&cfg.migrations_dir)?;
     let history = driver.migration_history().await?;
     let plan = migrate::plan_migrations(&dir, &history, to)?;
-    print_plan(&plan, format);
+    let analysis =
+        migrate_analysis::analyze_pending(driver, cfg, args, allow_destructive, &dir, &plan).await?;
+    print_plan(&plan, format, analysis.as_ref());
+    if let Some(a) = analysis.as_ref().filter(|a| a.failed()) {
+        a.print_failure();
+        return Ok(ExitCode::from(EXIT_ANALYSIS));
+    }
     if plan.is_empty() || dry_run {
         return Ok(ExitCode::SUCCESS);
     }
@@ -265,7 +338,7 @@ async fn apply(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat) {
+fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat, analysis: Option<&MigrationAnalysis>) {
     match format {
         PlanFormat::Json => println!(
             "{}",
@@ -274,6 +347,7 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat) {
                 "current_version": plan.current_version,
                 "target_version": plan.target_version,
                 "steps": plan.steps,
+                "analysis": analysis.map(MigrationAnalysis::to_json),
             }))
             .expect("serializable")
         ),
@@ -283,6 +357,9 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat) {
                     MigrationStep::Execute { file } => print!("-- {file}\n{}\n", file.sql.trim_end()),
                     MigrationStep::Rebase { file, .. } => println!("-- {file}: rebase (not executed)"),
                 }
+            }
+            if let Some(a) = analysis {
+                a.print_comments();
             }
         }
         PlanFormat::Text => {
@@ -305,6 +382,9 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat) {
                 }
             }
             println!();
+            if let Some(a) = analysis {
+                a.print_text();
+            }
         }
     }
 }

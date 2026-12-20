@@ -41,6 +41,13 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
         ("database_behind_a_baseline", database_behind_a_baseline),
         ("squash_refuses_to_lose_objects_or_data", squash_refuses_to_lose_objects_or_data),
         ("timestamp_versions", timestamp_versions),
+        (
+            "new_annotates_findings_and_fail_mode_writes_nothing",
+            new_annotates_findings_and_fail_mode_writes_nothing,
+        ),
+        ("apply_analyzes_each_pending_migration", apply_analyzes_each_pending_migration),
+        ("apply_on_a_fresh_database_has_no_lock_findings", apply_on_a_fresh_database_has_no_lock_findings),
+        ("unanalyzable_migrations_are_reported_not_failed", unanalyzable_migrations_are_reported_not_failed),
     ];
     cases
         .iter()
@@ -312,5 +319,187 @@ fn timestamp_versions(server: &Server) -> Result<(), Failed> {
         format!("{files:?}"),
     )?;
     p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Plan analysis of migrations
+
+/// `(file, ["rule object", ...])` for each analyzed file.
+type FileFindings = Vec<(String, Vec<String>)>;
+
+/// Exit code and findings of `migrate apply --dry-run --format json`.
+fn analyzed(p: &Project, extra: &[&str]) -> Result<(Option<i32>, FileFindings), Failed> {
+    let mut args = vec!["migrate", "apply", "--dry-run", "--format", "json"];
+    args.extend_from_slice(extra);
+    let out = p.cmd().args(&args).output()?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("{e}: {}", stderr(&out)))?;
+    let files = json["analysis"]["files"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .map(|f| {
+                    let findings = f["findings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| format!("{} {}", x["rule"].as_str().unwrap(), x["object"].as_str().unwrap()))
+                        .collect();
+                    (f["file"].as_str().unwrap().to_string(), findings)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((out.status.code(), files))
+}
+
+fn new_annotates_findings_and_fail_mode_writes_nothing(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    hand_written(&p);
+    p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    p.schema(
+        "CREATE TABLE users (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text NOT NULL, name text NOT NULL);
+         CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id));
+         CREATE INDEX orders_user_id_idx ON orders (user_id);",
+    );
+
+    p.cmd()
+        .args(["migrate", "new", "tighten", "--analysis", "fail"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("L003 set-not-null-scan  public.users.name"))
+        .stderr(predicate::str::contains("V0004__tighten.sql was not written"));
+    ensure(p.migration_files().len() == 3, format!("{:?}", p.migration_files()))?;
+
+    p.cmd()
+        .args(["migrate", "new", "tighten"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Analysis: 1 issue(s): 1 high  (mode: warn)"));
+    let v4 = p.read_migration("V0004__tighten.sql");
+    ensure(
+        v4.contains("-- [high L003] set-not-null-scan public.users.name: SET NOT NULL scans"),
+        v4.clone(),
+    )?;
+    ensure(v4.contains("--   hint: ADD CONSTRAINT"), v4.clone())?;
+    // The annotated file is still a valid migration.
+    p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+fn apply_analyzes_each_pending_migration(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    hand_written(&p);
+    p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    p.exec("INSERT INTO users (email, name) VALUES ('a@example.com', 'A')");
+
+    // Renames are not drops; later migrations see the new names.
+    p.migration(
+        "V0004__rename.sql",
+        "ALTER TABLE users RENAME TO accounts;\nALTER TABLE accounts RENAME COLUMN name TO display_name;\nALTER INDEX orders_user_id_idx RENAME TO orders_account_idx;\n",
+    );
+    p.migration(
+        "V0005__risky.sql",
+        "ALTER TABLE accounts ALTER COLUMN display_name SET NOT NULL;\nUPDATE accounts SET email = lower(email);\nALTER TABLE accounts DROP COLUMN email;\n",
+    );
+    p.migration(
+        "V0006__new_table.sql",
+        "CREATE TABLE audit (id bigint PRIMARY KEY, msg text);\nCREATE INDEX audit_msg_idx ON audit (msg);\n",
+    );
+
+    let (code, files) = analyzed(&p, &[])?;
+    ensure(code == Some(0), format!("{code:?}"))?;
+    let expected = vec![
+        ("V0004__rename.sql".to_string(), vec![]),
+        (
+            "V0005__risky.sql".to_string(),
+            vec!["D003 public.accounts.email".to_string(), "L003 public.accounts.display_name".to_string()],
+        ),
+        ("V0006__new_table.sql".to_string(), vec![]),
+    ];
+    ensure(files == expected, format!("{files:#?}"))?;
+
+    // Text output names each file; fail mode refuses and applies nothing.
+    p.cmd()
+        .args(["migrate", "apply", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Analysis of V0004__rename.sql: no issues found"))
+        .stdout(predicate::str::contains("Analysis of V0005__risky.sql: 2 issue(s): 1 critical, 1 high"));
+    p.cmd()
+        .args(["migrate", "apply", "--yes", "--analysis", "fail"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("analysis failed: 2 issue(s) at or above 'high'"));
+    ensure(history(&p).len() == 3, format!("nothing applied: {:?}", history(&p)))?;
+    // --allow-destructive covers the drop only; the threshold covers the rest.
+    p.cmd()
+        .args(["migrate", "apply", "--dry-run", "--analysis", "fail", "--allow-destructive"])
+        .assert()
+        .code(3);
+    p.cmd()
+        .args([
+            "migrate",
+            "apply",
+            "--dry-run",
+            "--analysis",
+            "fail",
+            "--allow-destructive",
+            "--fail-on",
+            "critical",
+        ])
+        .assert()
+        .success();
+
+    // SQL output stays executable; findings go to stderr.
+    let out = p.cmd().args(["migrate", "apply", "--dry-run", "--format", "sql"]).output()?;
+    ensure(!stdout(&out).contains("[critical D003]"), stdout(&out))?;
+    ensure(stderr(&out).contains("-- [critical D003] drop-column public.accounts.email"), stderr(&out))?;
+
+    p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    ensure(history(&p).len() == 6, format!("{:?}", history(&p)))?;
+    p.cmd().args(["migrate", "apply", "--yes", "--analysis", "fail"]).assert().success();
+    Ok(())
+}
+
+fn apply_on_a_fresh_database_has_no_lock_findings(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    hand_written(&p);
+    // V0003 indexes a table that V0002 creates in the same run: it is empty, nothing to lock.
+    let (code, files) = analyzed(&p, &["--analysis", "fail"])?;
+    ensure(code == Some(0), format!("{code:?} {files:?}"))?;
+    // Each file is judged on its own: V0002's foreign key gets its index only in V0003.
+    let expected = vec![
+        ("V0001__users.sql".to_string(), vec![]),
+        ("V0002__orders.sql".to_string(), vec!["P001 public.orders.orders_user_id_fkey".to_string()]),
+        ("V0003__index.sql".to_string(), vec![]),
+    ];
+    ensure(files == expected, format!("{files:#?}"))?;
+    p.cmd().args(["migrate", "apply", "--yes", "--analysis", "off"]).assert().success();
+    Ok(())
+}
+
+fn unanalyzable_migrations_are_reported_not_failed(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.migration(
+        "V0001__mood.sql",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok');\nCREATE TABLE t (id int PRIMARY KEY, m mood);\n",
+    );
+    p.cmd().args(["migrate", "apply", "--yes"]).assert().success();
+    // The declarative diff can't express renaming an enum value, so this file can't be analyzed.
+    p.migration("V0002__rename_value.sql", "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine';\n");
+    p.cmd()
+        .args(["migrate", "apply", "--dry-run", "--analysis", "fail"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("could not analyze V0002__rename_value.sql"));
+    let out = p.cmd().args(["migrate", "apply", "--dry-run", "--format", "json"]).output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let file = &json["analysis"]["files"][0];
+    ensure(file["error"].as_str().is_some_and(|e| e.contains("enum")), format!("{file:#}"))?;
+    p.cmd().args(["migrate", "apply", "--yes", "--analysis", "fail"]).assert().success();
     Ok(())
 }

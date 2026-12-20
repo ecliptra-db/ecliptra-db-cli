@@ -45,9 +45,9 @@ version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYM
 | `--dev-url` | `ECLIPTRA_DEV_URL` | `database.dev_url` |
 | `--schema` (repeatable) | – | `database.schemas` |
 | `--src` (repeatable) | – | `schema.paths` |
-| `--allow-destructive` (apply, plan) | – | `apply.allow_destructive` |
-| `--analysis` (plan, apply, check, analyze) | `ECLIPTRA_ANALYSIS` | `analysis.mode` |
-| `--fail-on` (plan, apply, check, analyze) | `ECLIPTRA_FAIL_ON` | `analysis.fail_on` |
+| `--allow-destructive` (apply, plan, analyze, migrate new/apply) | – | `apply.allow_destructive` |
+| `--analysis` (plan, apply, check, analyze, migrate new/apply) | `ECLIPTRA_ANALYSIS` | `analysis.mode` |
+| `--fail-on` (plan, apply, check, analyze, migrate new/apply) | `ECLIPTRA_FAIL_ON` | `analysis.fail_on` |
 | `-v` / `-vv` | `ECLIPTRA_LOG` (e.g. `debug`) | – |
 
 String values may reference the environment: `${VAR}` fails if `VAR` is unset,
