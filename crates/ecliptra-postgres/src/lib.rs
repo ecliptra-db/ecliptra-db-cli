@@ -6,6 +6,7 @@
 //! * **apply** – a single transaction guarded by a transaction-level advisory lock; the plan
 //!   is re-computed under the lock and must match the reviewed fingerprint.
 
+mod assess;
 mod connect;
 mod dialect;
 mod introspect;

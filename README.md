@@ -62,6 +62,30 @@ ecliptra inspect       # print the current schema as SQL
 Edit the files in `schema/`, then run `plan` / `apply` again. A larger example lives in
 [`examples/basic`](examples/basic).
 
+## Safety analysis
+
+Every plan is checked for changes that lose data, take long locks or can break running
+applications. Findings are ranked `critical`, `high`, `medium` or `low` and printed after
+the plan:
+
+```console
+$ ecliptra plan --analysis fail
+...
+Analysis: 2 issue(s): 1 critical, 1 high  (mode: fail, fail-on: high)
+
+  CRITICAL  D003 drop-column  public.users.legacy_name  (step 1)
+            drops column public.users.legacy_name and its data
+  HIGH      L002 non-concurrent-index  public.orders.orders_created_at_idx  (step 2)
+            CREATE INDEX orders_created_at_idx blocks writes to public.orders until the index is built
+            hint: create it beforehand with CREATE INDEX CONCURRENTLY ...
+error: analysis failed: 2 issue(s) at or above 'high'; ...
+```
+
+The default mode `warn` only prints. `fail` makes `plan`, `check` and `apply` exit with
+code 3 on findings at or above `--fail-on` (default `high`). `ecliptra analyze` prints only
+the findings and fails by default, for CI; `ecliptra rules` lists the rules. Every rule, its
+severity and the safer manual alternative: [docs/analysis.md](docs/analysis.md).
+
 ## Versioned migrations and baselines
 
 To ship changes as reviewed, numbered SQL files instead of applying `schema/` directly:

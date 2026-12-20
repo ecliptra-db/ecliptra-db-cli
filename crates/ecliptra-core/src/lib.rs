@@ -13,6 +13,7 @@
 //! Adding a new engine means implementing [`Driver`] + [`Dialect`]; the model, the
 //! diff and the plan are shared.
 
+pub mod analyze;
 pub mod diff;
 pub mod driver;
 pub mod error;
@@ -20,6 +21,9 @@ pub mod migrate;
 pub mod model;
 pub mod plan;
 
+pub use analyze::{
+    analyze, AnalysisConfig, AnalysisContext, ChangeTraits, Finding, IndexShape, Report, Severity,
+};
 pub use diff::{diff, Change};
 pub use driver::{ApplyOptions, ApplyReport, Dialect, Driver, MigrateOptions, MigrateReport, SqlSource};
 pub use error::{Error, Result};

@@ -67,6 +67,12 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
         ("non_public_schemas", non_public_schemas),
         ("unmanaged_objects_are_reported", unmanaged_objects_are_reported),
         ("apply_rejects_a_stale_plan", apply_rejects_a_stale_plan),
+        ("analysis_skips_tables_created_by_the_plan", analysis_skips_tables_created_by_the_plan),
+        ("analysis_warn_and_fail_modes", analysis_warn_and_fail_modes),
+        ("analysis_configuration", analysis_configuration),
+        ("analysis_engine_specific_rules", analysis_engine_specific_rules),
+        ("analyze_command", analyze_command),
+        ("rules_command_needs_no_database", rules_command_needs_no_database),
     ];
     cases
         .iter()
@@ -390,4 +396,235 @@ fn apply_rejects_a_stale_plan(server: &Server) -> Result<(), Failed> {
         driver.apply(&desired, &schemas, Some(&fresh.fingerprint()), &ApplyOptions::default()).await?;
         ensure(driver.plan(&desired, &schemas).await?.is_empty(), "converged")
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// Plan analysis
+
+/// BASE_SCHEMA with a dropped column, a new NOT NULL constraint and a new index on existing tables.
+fn risky_change() -> String {
+    BASE_SCHEMA
+        .replace("    name       text,\n", "")
+        .replace("note     varchar(200)", "note     varchar(200) NOT NULL")
+        .replace(
+            "orders (user_id);",
+            "orders (user_id);\nCREATE INDEX users_created_at_idx ON users (created_at);",
+        )
+}
+
+fn analysis_skips_tables_created_by_the_plan(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    // Everything is new: indexes, constraints and NOT NULL columns on empty tables are fine.
+    let out = p.cmd().args(["apply", "--yes", "--analysis", "fail", "--fail-on", "low"]).output()?;
+    ensure(out.status.success(), format!("{}\n{}", stdout(&out), stderr(&out)))?;
+    ensure(stdout(&out).contains("Analysis: no issues found"), stdout(&out))
+}
+
+fn analysis_warn_and_fail_modes(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.exec("INSERT INTO users (email, name) VALUES ('a@example.com', 'A')");
+    p.schema(&risky_change());
+
+    // warn (default): findings are printed, exit codes unchanged.
+    p.cmd()
+        .arg("plan")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("- drop column public.users.name  [destructive]  [critical D003]"))
+        .stdout(predicate::str::contains("[high L003]"))
+        .stdout(predicate::str::contains("Analysis: 3 issue(s): 1 critical, 2 high  (mode: warn)"))
+        .stdout(predicate::str::contains("L002 non-concurrent-index  public.users.users_created_at_idx"));
+    p.cmd().args(["plan", "--exit-code"]).assert().code(2);
+
+    // fail: exit 3, which wins over 2.
+    p.cmd()
+        .args(["plan", "--analysis", "fail", "--exit-code"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("analysis failed: 3 issue(s) at or above 'high'"));
+    p.cmd().arg("check").env("ECLIPTRA_ANALYSIS", "fail").assert().code(3);
+    p.cmd().arg("check").assert().code(2);
+
+    // The threshold decides; --allow-destructive covers the drop.
+    p.cmd().args(["plan", "--analysis", "fail", "--fail-on", "critical"]).assert().code(3);
+    p.cmd()
+        .args(["plan", "--analysis", "fail", "--fail-on", "critical", "--allow-destructive"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("public.users.name  (step 2)  (allowed)"));
+
+    // JSON carries the findings.
+    let out = p.cmd().args(["plan", "--format", "json", "--analysis", "fail"]).output()?;
+    ensure(out.status.code() == Some(3), stderr(&out))?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let a = &json["analysis"];
+    ensure(a["failed"] == true && a["max_severity"] == "critical", format!("{a:#}"))?;
+    ensure(a["counts"]["high"] == 2, format!("{a:#}"))?;
+    let rules: Vec<&str> =
+        a["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    ensure(rules == ["D003", "L003", "L002"], format!("{rules:?}"))?;
+    let out = p.cmd().args(["plan", "--format", "json", "--analysis", "off"]).output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    ensure(json["analysis"].is_null(), format!("{json:#}"))?;
+
+    // SQL output stays executable: findings go to stderr.
+    let out = p.cmd().args(["plan", "--format", "sql"]).output()?;
+    ensure(!stdout(&out).contains("D003"), stdout(&out))?;
+    ensure(stderr(&out).contains("-- [critical D003] drop-column public.users.name"), stderr(&out))?;
+
+    // apply stops before doing anything.
+    p.cmd().args(["apply", "--yes", "--allow-destructive", "--analysis", "fail"]).assert().code(3);
+    let cols = p.query_strings(
+        "SELECT column_name::text FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'name'",
+    );
+    ensure(cols == ["name"], "apply must not run when the analysis fails")?;
+
+    // warn mode applies as before.
+    p.cmd().args(["apply", "--yes", "--allow-destructive"]).assert().success();
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+fn analysis_configuration(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.schema(&risky_change());
+
+    p.write_config("[analysis]\nmode = \"fail\"\n");
+    p.cmd().arg("plan").assert().code(3);
+    // The flag wins over the file.
+    p.cmd().args(["plan", "--analysis", "warn"]).assert().success();
+
+    p.write_config(
+        r#"
+[analysis]
+mode = "fail"
+fail_on = "medium"
+
+[analysis.rules]
+L002 = "off"
+l003 = "low"
+
+[[analysis.ignore]]
+rule = "D003"
+object = "public.users.na*"
+reason = "replaced by display_name"
+"#,
+    );
+    let out = p.cmd().arg("plan").output()?;
+    ensure(out.status.success(), format!("{}\n{}", stdout(&out), stderr(&out)))?;
+    let text = stdout(&out);
+    ensure(text.contains("Analysis: 1 issue(s): 1 low  (mode: fail, fail-on: medium)"), text.clone())?;
+    ensure(!text.contains("D003") && !text.contains("L002"), text.clone())?;
+
+    p.write_config("[analysis.rules]\nL999 = \"off\"\n");
+    p.cmd()
+        .arg("plan")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("unknown analysis rule \"L999\""));
+    p.write_config("[[analysis.ignore]]\nrule = \"D003\"\nobject = \"*\"\n");
+    p.cmd().arg("plan").assert().code(1).stderr(predicate::str::contains("reason"));
+    Ok(())
+}
+
+fn analysis_engine_specific_rules(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    let changed = BASE_SCHEMA
+        // Postgres can't use a new enum value in the transaction that adds it.
+        .replace("('new', 'paid')", "('new', 'paid', 'shipped')")
+        .replace("DEFAULT 'new'", "DEFAULT 'shipped'")
+        // Lossy and rewriting; widening to text is neither.
+        .replace("amount   numeric(12, 2)", "amount   numeric(12, 0)")
+        .replace("note     varchar(200)", "note     text")
+        // A volatile default rewrites the table; a constant one doesn't.
+        .replace(
+            "created_at timestamptz NOT NULL DEFAULT now()",
+            "created_at timestamptz NOT NULL DEFAULT now(),\n    token uuid DEFAULT gen_random_uuid(),\n    active boolean DEFAULT true",
+        )
+        // A new table without a primary key, with an unindexed foreign key.
+        + "\nCREATE TABLE audit (msg text, user_id bigint REFERENCES users (id));\n";
+    p.schema(&changed);
+
+    let out = p.cmd().args(["plan", "--format", "json"]).output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let mut found: Vec<String> = json["analysis"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{} {}", f["rule"].as_str().unwrap(), f["object"].as_str().unwrap()))
+        .collect();
+    found.sort();
+    let expected = [
+        "C004 public.order_status",
+        "D005 public.orders.amount",
+        "L001 public.orders.amount",
+        "L006 public.users.token",
+        "P001 public.audit.audit_user_id_fkey",
+        "P002 public.audit",
+    ];
+    ensure(found == expected, format!("expected {expected:?}, got {found:?}"))?;
+
+    // C004 is right: applying this plan fails in Postgres.
+    p.cmd()
+        .args(["apply", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unsafe use of new value"));
+    Ok(())
+}
+
+fn analyze_command(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.cmd().arg("analyze").assert().success().stdout(predicate::str::contains("No changes"));
+
+    p.schema(&risky_change());
+    // Fails by default, even when the config says warn.
+    p.write_config("[analysis]\nmode = \"warn\"\n");
+    let out = p.cmd().arg("analyze").output()?;
+    ensure(out.status.code() == Some(3), format!("{}\n{}", stdout(&out), stderr(&out)))?;
+    let text = stdout(&out);
+    ensure(text.contains("Analysis: 3 issue(s)") && text.contains("D003 drop-column"), text.clone())?;
+    ensure(!text.contains("DROP COLUMN name;"), format!("analyze prints no SQL:\n{text}"))?;
+
+    p.cmd().args(["analyze", "--analysis", "warn"]).assert().success();
+    p.cmd().args(["analyze", "--fail-on", "critical", "--allow-destructive"]).assert().success();
+
+    let out = p.cmd().args(["analyze", "--format", "json"]).output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    ensure(json["analysis"]["failed"] == true && json["changes"] == 3, format!("{json:#}"))?;
+    ensure(json.get("steps").is_none(), "analyze JSON has no steps")
+}
+
+fn rules_command_needs_no_database(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.write_config("[analysis]\nmode = \"fail\"\nfail_on = \"medium\"\n[analysis.rules]\nL002 = \"off\"\nP001 = \"high\"\n");
+    let out = p.cmd().arg("rules").env_remove("TEST_DATABASE_URL").output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let text = stdout(&out);
+    ensure(text.contains("Analysis mode: fail, fail-on: medium"), text.clone())?;
+    ensure(text.lines().any(|l| l.starts_with("L002") && l.contains(" off ")), text.clone())?;
+    ensure(text.lines().any(|l| l.starts_with("P001") && l.contains("low       high")), text.clone())?;
+
+    let out = p.cmd().args(["rules", "--format", "json"]).env_remove("TEST_DATABASE_URL").output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let rules = json["rules"].as_array().unwrap();
+    ensure(rules.len() >= 25, format!("{} rules", rules.len()))?;
+    let l002 = rules.iter().find(|r| r["id"] == "L002").unwrap();
+    ensure(l002["enabled"] == false && l002["severity"].is_null(), format!("{l002:#}"))?;
+
+    p.write_config("[analysis.rules]\nX1 = \"off\"\n");
+    p.cmd().arg("rules").env_remove("TEST_DATABASE_URL").assert().code(1);
+    Ok(())
 }

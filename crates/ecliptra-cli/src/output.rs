@@ -1,6 +1,9 @@
 //! Human and machine readable rendering of plans.
 
-use crate::PlanFormat;
+use crate::analysis::Outcome;
+use crate::config::{AnalysisMode, AnalysisSettings};
+use crate::{PlanFormat, ReportFormat};
+use ecliptra_core::analyze::{self, Finding, RuleSetting, Severity};
 use ecliptra_core::diff::Action;
 use ecliptra_core::Plan;
 use std::io::IsTerminal;
@@ -33,7 +36,17 @@ pub fn ok_label() -> String {
     err("1;32", "ok:")
 }
 
-pub fn print_plan(plan: &Plan, format: PlanFormat) {
+fn severity_color(s: Severity) -> &'static str {
+    match s {
+        Severity::Critical => "1;31",
+        Severity::High => "31",
+        Severity::Medium => "33",
+        Severity::Low => "2",
+    }
+}
+
+/// `analysis` is `None` when the analysis is off.
+pub fn print_plan(plan: &Plan, format: PlanFormat, analysis: Option<&Outcome>) {
     match format {
         PlanFormat::Json => {
             let value = serde_json::json!({
@@ -41,6 +54,7 @@ pub fn print_plan(plan: &Plan, format: PlanFormat) {
                 "changes": plan.steps.len(),
                 "destructive": plan.destructive_steps().count(),
                 "steps": plan.steps,
+                "analysis": analysis.map(Outcome::to_json),
             });
             println!("{}", serde_json::to_string_pretty(&value).expect("plan is serializable"));
         }
@@ -48,6 +62,13 @@ pub fn print_plan(plan: &Plan, format: PlanFormat) {
             if !plan.is_empty() {
                 println!("-- ecliptra plan {}", plan.fingerprint());
                 print!("{}", plan.to_sql());
+            }
+            // stderr, so that stdout stays an executable script.
+            if let Some(a) = analysis.filter(|a| !a.report.is_empty()) {
+                eprintln!("-- {}", analysis_header(a));
+                for f in &a.report.findings {
+                    eprintln!("-- [{} {}] {} {}: {}", f.severity, f.rule, f.name, f.object, f.message);
+                }
             }
         }
         PlanFormat::Text => {
@@ -66,13 +87,17 @@ pub fn print_plan(plan: &Plan, format: PlanFormat) {
                     String::new()
                 }
             );
-            for step in &plan.steps {
+            for (i, step) in plan.steps.iter().enumerate() {
                 let (sym, code) = match step.change.action() {
                     Action::Create => ("+", "32"),
                     Action::Alter => ("~", "33"),
                     Action::Drop => ("-", "31"),
                 };
-                let tag = if step.destructive { out("1;31", "  [destructive]") } else { String::new() };
+                let mut tag = if step.destructive { out("1;31", "  [destructive]") } else { String::new() };
+                for f in analysis.iter().flat_map(|a| a.report.for_step(i)) {
+                    let label = format!("[{} {}]", f.severity, f.rule);
+                    tag.push_str(&format!("  {}", out(severity_color(f.severity), &label)));
+                }
                 println!("  {} {}{tag}", out(code, sym), step.description);
                 for stmt in &step.statements {
                     for line in format!("{stmt};").lines() {
@@ -81,6 +106,156 @@ pub fn print_plan(plan: &Plan, format: PlanFormat) {
                 }
             }
             println!();
+            if let Some(a) = analysis {
+                print_findings(a);
+            }
+        }
+    }
+}
+
+fn analysis_header(a: &Outcome) -> String {
+    let mode = match a.mode {
+        AnalysisMode::Fail => format!("mode: fail, fail-on: {}", a.fail_on),
+        m => format!("mode: {}", m.as_str()),
+    };
+    if a.report.is_empty() {
+        return format!("Analysis: no issues found  ({mode})");
+    }
+    let counts: Vec<String> = Severity::ALL
+        .iter()
+        .map(|s| (s, a.report.count(*s)))
+        .filter(|(_, n)| *n > 0)
+        .map(|(s, n)| format!("{n} {s}"))
+        .collect();
+    format!("Analysis: {} issue(s): {}  ({mode})", a.report.findings.len(), counts.join(", "))
+}
+
+fn print_findings(a: &Outcome) {
+    println!("{}", analysis_header(a));
+    if a.report.is_empty() {
+        println!();
+        return;
+    }
+    println!();
+    for f in &a.report.findings {
+        print_finding(f);
+    }
+    println!();
+}
+
+fn print_finding(f: &Finding) {
+    let label = format!("{:<8}", f.severity.as_str().to_uppercase());
+    let step = f.step.map(|s| format!("  (step {})", s + 1)).unwrap_or_default();
+    let allowed = if f.allowed { "  (allowed)" } else { "" };
+    println!(
+        "  {}  {} {}  {}{step}{allowed}",
+        out(severity_color(f.severity), &label),
+        f.rule,
+        f.name,
+        f.object
+    );
+    println!("            {}", f.message);
+    if let Some(hint) = &f.hint {
+        println!("            {}", out("2", &format!("hint: {hint}")));
+    }
+}
+
+/// Explains why an analysis failed (to stderr).
+pub fn print_analysis_failure(a: &Outcome) {
+    eprintln!(
+        "{} analysis failed: {} issue(s) at or above '{}'; fix them, adjust [analysis] rules or ignores, or re-run with --analysis warn (see docs/analysis.md)",
+        error_label(),
+        a.blocking(),
+        a.fail_on
+    );
+}
+
+/// `ecliptra analyze`: the findings without the plan's SQL.
+pub fn print_analysis(plan: &Plan, analysis: Option<&Outcome>, format: ReportFormat) {
+    match format {
+        ReportFormat::Json => {
+            let value = serde_json::json!({
+                "fingerprint": plan.fingerprint(),
+                "changes": plan.steps.len(),
+                "analysis": analysis.map(Outcome::to_json),
+            });
+            println!("{}", serde_json::to_string_pretty(&value).expect("analysis is serializable"));
+        }
+        ReportFormat::Text => {
+            if plan.is_empty() {
+                println!("No changes. The database matches the desired schema.");
+                return;
+            }
+            println!("Plan {}: {} change(s)\n", plan.fingerprint(), plan.steps.len());
+            match analysis {
+                Some(a) => print_findings(a),
+                None => println!("Analysis is off."),
+            }
+        }
+    }
+}
+
+/// `ecliptra rules`.
+pub fn print_rules(settings: &AnalysisSettings, format: ReportFormat) {
+    let effective = |id: &str, default: Severity| -> Option<Severity> {
+        match settings.rules.rules.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)).map(|(_, v)| *v) {
+            Some(RuleSetting::Off) => None,
+            Some(RuleSetting::Severity(s)) => Some(s),
+            None => Some(default),
+        }
+    };
+    match format {
+        ReportFormat::Json => {
+            let rules: Vec<serde_json::Value> = analyze::RULES
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "category": r.category,
+                        "default_severity": r.default_severity,
+                        "severity": effective(r.id, r.default_severity),
+                        "enabled": effective(r.id, r.default_severity).is_some(),
+                        "covered_by_allow_destructive": r.covered_by_allow_destructive,
+                        "summary": r.summary,
+                    })
+                })
+                .collect();
+            let value = serde_json::json!({
+                "mode": settings.mode.as_str(),
+                "fail_on": settings.fail_on,
+                "rules": rules,
+            });
+            println!("{}", serde_json::to_string_pretty(&value).expect("rules are serializable"));
+        }
+        ReportFormat::Text => {
+            let mode = match settings.mode {
+                AnalysisMode::Fail => format!("fail, fail-on: {}", settings.fail_on),
+                m => m.as_str().to_string(),
+            };
+            println!("Analysis mode: {mode}. Details: docs/analysis.md\n");
+            println!(
+                "{:<5} {:<26} {:<14} {:<9} {:<9} SUMMARY",
+                "ID", "NAME", "CATEGORY", "DEFAULT", "SEVERITY"
+            );
+            for r in analyze::RULES {
+                let sev = effective(r.id, r.default_severity);
+                let sev_text = format!("{:<9}", sev.map_or("off", Severity::as_str));
+                let sev_text = match sev {
+                    Some(s) if s != r.default_severity => out(severity_color(s), &sev_text),
+                    None => out("2", &sev_text),
+                    _ => sev_text,
+                };
+                println!(
+                    "{:<5} {:<26} {:<14} {:<9} {} {}",
+                    r.id,
+                    r.name,
+                    r.category.as_str(),
+                    r.default_severity.as_str(),
+                    sev_text,
+                    r.summary
+                );
+            }
         }
     }
 }

@@ -125,7 +125,9 @@ impl Project {
             .env("NO_COLOR", "1")
             .env_remove("ECLIPTRA_DATABASE_URL")
             .env_remove("ECLIPTRA_DEV_URL")
-            .env_remove("ECLIPTRA_CONFIG");
+            .env_remove("ECLIPTRA_CONFIG")
+            .env_remove("ECLIPTRA_ANALYSIS")
+            .env_remove("ECLIPTRA_FAIL_ON");
         c
     }
 
