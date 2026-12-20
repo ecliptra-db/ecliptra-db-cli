@@ -1,6 +1,6 @@
 # Design: diff analysis (destructive and unoptimized changes)
 
-Status: phase 1 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phases 1 and 2 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -315,5 +315,28 @@ Rules: D001–D004, L002–L005, C001–C003, C006, P005. Differences from the p
 - L004 skips constraints whose definition is already `NOT VALID`.
 - The documentation test checks for a `### <ID> <name>` heading per rule in
   `docs/analysis.md`; a second test checks IDs are unique and their prefix matches the category.
-- Not yet built: the `analyze` and `rules` commands, `migrate` integration, the dialect hook
-  and the rules that need it (phases 2 and 3).
+
+## 13. Phase 2 as built
+
+Rules: D005, L001, L006, L007, L008, C004, C005, C007, P001–P004, and the `analyze` and
+`rules` commands. Differences from the plan above:
+
+- The dialect hook is three methods with default bodies: `assess(change) -> ChangeTraits`
+  (`rewrites_table`, `lossy`, `may_fail`, `volatile_default`), `index_shape(index)` and
+  `constraint_columns(constraint)`. Index and constraint parsing moved into the dialect too,
+  because definitions are engine syntax. Without answers, type and default rules assume the
+  worse case and index rules skip.
+- New rule **C007 type-change-may-fail** (high): casts that can reject values (narrowing
+  integers, parsing text). D005 is kept for casts that silently change values, and C007
+  doesn't repeat a change D005 reports. The design had lumped both into D005.
+- **C004** is `high`, not `medium`: Postgres always rejects the apply.
+- **L007** is named `add-generated-column` and also covers stored generated columns.
+- **L008** is `high`, not `medium`: `DROP INDEX` takes `ACCESS EXCLUSIVE` and the single
+  transaction holds it through the rebuild, which blocks reads too.
+- `analyze` ignores `analysis.mode` and defaults to `fail` (flag and env still win).
+  `rules` reads only `[analysis]`, without a database URL.
+- The Postgres cast and default tables were checked against a real server: rewrite or not
+  via `pg_relation_filenode` before and after, truncation of explicit casts, and the
+  enum-value error.
+
+Not yet built: `migrate` integration (phase 3) and severity based on table size (phase 4).

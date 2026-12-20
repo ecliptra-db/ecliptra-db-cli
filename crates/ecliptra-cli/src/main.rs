@@ -96,6 +96,22 @@ enum Command {
         #[command(flatten)]
         analysis: analysis::AnalysisArgs,
     },
+    /// Analyze the plan and print only the findings (exit 3 when they fail)
+    Analyze {
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+        /// Analyze as `apply --allow-destructive` would: drops don't fail the analysis
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Mode defaults to `fail` here, whatever analysis.mode says
+        #[command(flatten)]
+        analysis: analysis::AnalysisArgs,
+    },
+    /// List the analysis rules with their default and configured severity (no database needed)
+    Rules {
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+    },
     /// Versioned migrations: generate, apply, squash into baselines
     Migrate {
         #[command(subcommand)]
@@ -106,6 +122,12 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum InspectFormat {
     Sql,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+pub enum ReportFormat {
+    Text,
     Json,
 }
 
@@ -141,8 +163,13 @@ fn init_logging(verbose: u8) {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
-    if let Command::Init { force } = cli.command {
-        return init(force);
+    match cli.command {
+        Command::Init { force } => return init(force),
+        Command::Rules { format } => {
+            output::print_rules(&Config::load_analysis(cli.config.as_deref())?, format);
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
     }
     let cfg = Config::load(
         cli.config.as_deref(),
@@ -151,7 +178,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let driver = make_driver(&cfg)?;
 
     match cli.command {
-        Command::Init { .. } => unreachable!(),
+        Command::Init { .. } | Command::Rules { .. } => unreachable!(),
+        Command::Analyze { format, allow_destructive, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+            let outcome = analysis::run(
+                &cfg,
+                &analysis,
+                config::AnalysisMode::Fail,
+                allow_destructive || cfg.allow_destructive,
+                computed.input(driver.dialect()),
+            );
+            output::print_analysis(&computed.plan, outcome.as_ref(), format);
+            if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+                output::print_analysis_failure(a);
+                return Ok(ExitCode::from(EXIT_ANALYSIS));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Migrate { command } => migrate_cmd::run(command, driver.as_ref(), &cfg).await,
         Command::Inspect { format } => {
             let db = driver.inspect(&cfg.schemas).await?;
@@ -163,7 +206,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Plan { format, exit_code, allow_destructive, analysis } => {
             let computed = compute_plan(driver.as_ref(), &cfg).await?;
-            let outcome = computed.analyze(&cfg, &analysis, allow_destructive || cfg.allow_destructive);
+            let outcome = computed.analyze(
+                driver.dialect(),
+                &cfg,
+                &analysis,
+                allow_destructive || cfg.allow_destructive,
+            );
             output::print_plan(&computed.plan, format, outcome.as_ref());
             if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
                 output::print_analysis_failure(a);
@@ -181,7 +229,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("in sync: the database matches the desired schema");
                 return Ok(ExitCode::SUCCESS);
             }
-            let outcome = computed.analyze(&cfg, &analysis, cfg.allow_destructive);
+            let outcome = computed.analyze(driver.dialect(), &cfg, &analysis, cfg.allow_destructive);
             output::print_plan(&computed.plan, PlanFormat::Text, outcome.as_ref());
             if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
                 output::print_analysis_failure(a);
@@ -192,7 +240,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Apply { dry_run, yes, allow_destructive, format, analysis } => {
             let computed = compute_plan(driver.as_ref(), &cfg).await?;
             let allow_destructive = allow_destructive || cfg.allow_destructive;
-            let outcome = computed.analyze(&cfg, &analysis, allow_destructive);
+            let outcome = computed.analyze(driver.dialect(), &cfg, &analysis, allow_destructive);
             let plan = &computed.plan;
             output::print_plan(plan, format, outcome.as_ref());
             if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
@@ -243,13 +291,19 @@ struct Computed {
 }
 
 impl Computed {
+    fn input<'a>(&'a self, dialect: &'a dyn ecliptra_core::Dialect) -> analysis::Input<'a> {
+        analysis::Input { dialect, current: &self.current, desired: &self.desired, plan: &self.plan }
+    }
+
+    /// Analyzes with the configured mode (`--analysis`, else `analysis.mode`).
     fn analyze(
         &self,
+        dialect: &dyn ecliptra_core::Dialect,
         cfg: &Config,
         args: &analysis::AnalysisArgs,
         allow_destructive: bool,
     ) -> Option<analysis::Outcome> {
-        analysis::run(cfg, args, allow_destructive, &self.current, &self.desired, &self.plan)
+        analysis::run(cfg, args, cfg.analysis_mode, allow_destructive, self.input(dialect))
     }
 }
 

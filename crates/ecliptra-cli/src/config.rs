@@ -140,14 +140,13 @@ pub struct Config {
 impl Config {
     /// Loads `path` (or `./ecliptra.toml` when it exists) and applies `overrides`.
     pub fn load(path: Option<&Path>, overrides: Overrides) -> Result<Self> {
-        let (file, base_dir) = match path {
-            Some(p) => (read_file(p)?, p.parent().map(Path::to_path_buf).unwrap_or_default()),
-            None if Path::new(DEFAULT_CONFIG).exists() => {
-                (read_file(Path::new(DEFAULT_CONFIG))?, PathBuf::new())
-            }
-            None => (FileConfig::default(), PathBuf::new()),
-        };
+        let (file, base_dir) = load_file(path)?;
         Self::resolve(file, &base_dir, overrides)
+    }
+
+    /// Only the `[analysis]` settings, for commands that need no database.
+    pub fn load_analysis(path: Option<&Path>) -> Result<AnalysisSettings> {
+        AnalysisSettings::resolve(&load_file(path)?.0.analysis)
     }
 
     fn resolve(file: FileConfig, base_dir: &Path, o: Overrides) -> Result<Self> {
@@ -197,11 +196,8 @@ impl Config {
             bail!("apply.history_schema ({history_schema}) must not be one of the managed schemas");
         }
 
-        let analysis = resolve_analysis(&file.analysis)?;
-        let fail_on = match &file.analysis.fail_on {
-            Some(s) => s.parse().map_err(anyhow::Error::msg).context("analysis.fail_on")?,
-            None => Severity::High,
-        };
+        let AnalysisSettings { mode: analysis_mode, fail_on, rules: analysis } =
+            AnalysisSettings::resolve(&file.analysis)?;
 
         Ok(Self {
             driver,
@@ -215,11 +211,36 @@ impl Config {
             history_schema,
             migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
             version_format: file.migrations.version_format.unwrap_or_default(),
-            analysis_mode: file.analysis.mode.unwrap_or_default(),
+            analysis_mode,
             fail_on,
             analysis,
         })
     }
+}
+
+/// Resolved `[analysis]` section.
+pub struct AnalysisSettings {
+    pub mode: AnalysisMode,
+    pub fail_on: Severity,
+    pub rules: AnalysisConfig,
+}
+
+impl AnalysisSettings {
+    fn resolve(section: &AnalysisSection) -> Result<Self> {
+        let fail_on = match &section.fail_on {
+            Some(s) => s.parse().map_err(anyhow::Error::msg).context("analysis.fail_on")?,
+            None => Severity::High,
+        };
+        Ok(Self { mode: section.mode.unwrap_or_default(), fail_on, rules: resolve_analysis(section)? })
+    }
+}
+
+fn load_file(path: Option<&Path>) -> Result<(FileConfig, PathBuf)> {
+    Ok(match path {
+        Some(p) => (read_file(p)?, p.parent().map(Path::to_path_buf).unwrap_or_default()),
+        None if Path::new(DEFAULT_CONFIG).exists() => (read_file(Path::new(DEFAULT_CONFIG))?, PathBuf::new()),
+        None => (FileConfig::default(), PathBuf::new()),
+    })
 }
 
 fn resolve_analysis(section: &AnalysisSection) -> Result<AnalysisConfig> {

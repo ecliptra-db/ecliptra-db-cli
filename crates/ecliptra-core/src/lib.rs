@@ -21,7 +21,9 @@ pub mod migrate;
 pub mod model;
 pub mod plan;
 
-pub use analyze::{analyze, AnalysisConfig, AnalysisContext, Finding, Report, Severity};
+pub use analyze::{
+    analyze, AnalysisConfig, AnalysisContext, ChangeTraits, Finding, IndexShape, Report, Severity,
+};
 pub use diff::{diff, Change};
 pub use driver::{ApplyOptions, ApplyReport, Dialect, Driver, MigrateOptions, MigrateReport, SqlSource};
 pub use error::{Error, Result};

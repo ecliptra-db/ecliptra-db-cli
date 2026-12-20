@@ -1,9 +1,9 @@
 //! Human and machine readable rendering of plans.
 
 use crate::analysis::Outcome;
-use crate::config::AnalysisMode;
-use crate::PlanFormat;
-use ecliptra_core::analyze::{Finding, Severity};
+use crate::config::{AnalysisMode, AnalysisSettings};
+use crate::{PlanFormat, ReportFormat};
+use ecliptra_core::analyze::{self, Finding, RuleSetting, Severity};
 use ecliptra_core::diff::Action;
 use ecliptra_core::Plan;
 use std::io::IsTerminal;
@@ -168,4 +168,94 @@ pub fn print_analysis_failure(a: &Outcome) {
         a.blocking(),
         a.fail_on
     );
+}
+
+/// `ecliptra analyze`: the findings without the plan's SQL.
+pub fn print_analysis(plan: &Plan, analysis: Option<&Outcome>, format: ReportFormat) {
+    match format {
+        ReportFormat::Json => {
+            let value = serde_json::json!({
+                "fingerprint": plan.fingerprint(),
+                "changes": plan.steps.len(),
+                "analysis": analysis.map(Outcome::to_json),
+            });
+            println!("{}", serde_json::to_string_pretty(&value).expect("analysis is serializable"));
+        }
+        ReportFormat::Text => {
+            if plan.is_empty() {
+                println!("No changes. The database matches the desired schema.");
+                return;
+            }
+            println!("Plan {}: {} change(s)\n", plan.fingerprint(), plan.steps.len());
+            match analysis {
+                Some(a) => print_findings(a),
+                None => println!("Analysis is off."),
+            }
+        }
+    }
+}
+
+/// `ecliptra rules`.
+pub fn print_rules(settings: &AnalysisSettings, format: ReportFormat) {
+    let effective = |id: &str, default: Severity| -> Option<Severity> {
+        match settings.rules.rules.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)).map(|(_, v)| *v) {
+            Some(RuleSetting::Off) => None,
+            Some(RuleSetting::Severity(s)) => Some(s),
+            None => Some(default),
+        }
+    };
+    match format {
+        ReportFormat::Json => {
+            let rules: Vec<serde_json::Value> = analyze::RULES
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "category": r.category,
+                        "default_severity": r.default_severity,
+                        "severity": effective(r.id, r.default_severity),
+                        "enabled": effective(r.id, r.default_severity).is_some(),
+                        "covered_by_allow_destructive": r.covered_by_allow_destructive,
+                        "summary": r.summary,
+                    })
+                })
+                .collect();
+            let value = serde_json::json!({
+                "mode": settings.mode.as_str(),
+                "fail_on": settings.fail_on,
+                "rules": rules,
+            });
+            println!("{}", serde_json::to_string_pretty(&value).expect("rules are serializable"));
+        }
+        ReportFormat::Text => {
+            let mode = match settings.mode {
+                AnalysisMode::Fail => format!("fail, fail-on: {}", settings.fail_on),
+                m => m.as_str().to_string(),
+            };
+            println!("Analysis mode: {mode}. Details: docs/analysis.md\n");
+            println!(
+                "{:<5} {:<26} {:<14} {:<9} {:<9} SUMMARY",
+                "ID", "NAME", "CATEGORY", "DEFAULT", "SEVERITY"
+            );
+            for r in analyze::RULES {
+                let sev = effective(r.id, r.default_severity);
+                let sev_text = format!("{:<9}", sev.map_or("off", Severity::as_str));
+                let sev_text = match sev {
+                    Some(s) if s != r.default_severity => out(severity_color(s), &sev_text),
+                    None => out("2", &sev_text),
+                    _ => sev_text,
+                };
+                println!(
+                    "{:<5} {:<26} {:<14} {:<9} {} {}",
+                    r.id,
+                    r.name,
+                    r.category.as_str(),
+                    r.default_severity.as_str(),
+                    sev_text,
+                    r.summary
+                );
+            }
+        }
+    }
 }

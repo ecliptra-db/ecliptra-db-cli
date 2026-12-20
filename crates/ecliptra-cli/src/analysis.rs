@@ -2,7 +2,7 @@
 
 use crate::config::{AnalysisMode, Config};
 use ecliptra_core::analyze::{self, AnalysisContext, Report, Severity};
-use ecliptra_core::{Database, Plan};
+use ecliptra_core::{Database, Dialect, Plan};
 
 /// `--analysis` and `--fail-on`, shared by `plan`, `apply` and `check`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -55,21 +55,35 @@ impl Outcome {
     }
 }
 
-/// Analyzes `plan`, or returns `None` when the analysis is off.
+/// The inputs of one analysis.
+pub struct Input<'a> {
+    pub dialect: &'a dyn Dialect,
+    pub current: &'a Database,
+    pub desired: &'a Database,
+    pub plan: &'a Plan,
+}
+
+/// Analyzes `plan`, or returns `None` when the analysis is off. `default_mode` applies when
+/// neither `--analysis` nor `ECLIPTRA_ANALYSIS` is given.
 pub fn run(
     cfg: &Config,
     args: &AnalysisArgs,
+    default_mode: AnalysisMode,
     allow_destructive: bool,
-    current: &Database,
-    desired: &Database,
-    plan: &Plan,
+    input: Input,
 ) -> Option<Outcome> {
-    let mode = args.mode.unwrap_or(cfg.analysis_mode);
+    let mode = args.mode.unwrap_or(default_mode);
     if mode == AnalysisMode::Off {
         return None;
     }
     let mut analysis_cfg = cfg.analysis.clone();
     analysis_cfg.allow_destructive = allow_destructive;
-    let report = analyze::analyze(&AnalysisContext { current, desired, plan }, &analysis_cfg);
+    let ctx = AnalysisContext {
+        current: input.current,
+        desired: input.desired,
+        plan: input.plan,
+        dialect: input.dialect,
+    };
+    let report = analyze::analyze(&ctx, &analysis_cfg);
     Some(Outcome { mode, fail_on: args.fail_on.unwrap_or(cfg.fail_on), report })
 }

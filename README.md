@@ -82,8 +82,9 @@ error: analysis failed: 2 issue(s) at or above 'high'; ...
 ```
 
 The default mode `warn` only prints. `fail` makes `plan`, `check` and `apply` exit with
-code 3 on findings at or above `--fail-on` (default `high`). Every rule, its severity and the
-safer manual alternative: [docs/analysis.md](docs/analysis.md).
+code 3 on findings at or above `--fail-on` (default `high`). `ecliptra analyze` prints only
+the findings and fails by default, for CI; `ecliptra rules` lists the rules. Every rule, its
+severity and the safer manual alternative: [docs/analysis.md](docs/analysis.md).
 
 ## Versioned migrations and baselines
 

@@ -8,11 +8,12 @@
 //! each, in `docs/analysis.md`.
 
 use crate::diff::Change;
+use crate::driver::Dialect;
 use crate::error::{Error, Result};
-use crate::model::{ConstraintKind, Database, QualifiedName};
+use crate::model::{Column, ConstraintKind, Database, QualifiedName, Table};
 use crate::plan::Plan;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -78,6 +79,60 @@ pub enum Category {
     Performance,
 }
 
+impl Category {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Destructive => "destructive",
+            Category::Locking => "locking",
+            Category::Compatibility => "compatibility",
+            Category::Performance => "performance",
+        }
+    }
+}
+
+/// Engine-specific facts about one change, from [`Dialect::assess`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeTraits {
+    /// The engine rewrites the whole table (type change, column filled by a volatile default).
+    pub rewrites_table: bool,
+    /// Existing values may be changed silently (truncation, rounding, lost precision).
+    pub lossy: bool,
+    /// The conversion may reject existing values, so the statement can fail.
+    pub may_fail: bool,
+    /// The column default is evaluated per row (volatile).
+    pub volatile_default: bool,
+}
+
+impl ChangeTraits {
+    /// What a dialect that knows nothing about its engine assumes: report rather than miss.
+    pub fn conservative(change: &Change) -> Self {
+        match change {
+            Change::AlterColumnType { .. } => {
+                Self { rewrites_table: true, may_fail: true, ..Self::default() }
+            }
+            Change::AddColumn { column, .. } if column.default.is_some() => {
+                Self { rewrites_table: true, volatile_default: true, ..Self::default() }
+            }
+            _ => Self::default(),
+        }
+    }
+}
+
+/// The parts of an index (or of a constraint's index) that the analysis compares, from
+/// [`Dialect::index_shape`] and [`Dialect::constraint_columns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexShape {
+    /// Access method, e.g. `btree`.
+    pub method: String,
+    pub unique: bool,
+    /// Key columns or expressions in order, engine-normalized, without sort order.
+    pub keys: Vec<String>,
+    /// Non-key (covering) columns.
+    pub include: Vec<String>,
+    /// Predicate of a partial index.
+    pub predicate: Option<String>,
+}
+
 /// One issue found in a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -132,6 +187,18 @@ pub struct AnalysisContext<'a> {
     pub current: &'a Database,
     pub desired: &'a Database,
     pub plan: &'a Plan,
+    /// Answers engine-specific questions (casts, volatility, index definitions).
+    pub dialect: &'a dyn Dialect,
+}
+
+/// An index or index-backed constraint of a desired table, as the P rules compare them.
+struct ShapedIndex {
+    name: String,
+    shape: IndexShape,
+    /// A primary key or unique constraint rather than a plain index.
+    constraint: bool,
+    /// Plan step creating it, if the plan does.
+    created_at: Option<usize>,
 }
 
 impl AnalysisContext<'_> {
@@ -151,6 +218,71 @@ impl AnalysisContext<'_> {
 
     fn table_dropped(&self, table: &QualifiedName) -> bool {
         self.any_change(|c| matches!(c, Change::DropTable { name } if name == table))
+    }
+
+    /// Indexes and primary key / unique constraints of a desired table, with the plan step
+    /// that creates each one. Definitions the dialect can't read are skipped.
+    fn shaped_indexes(&self, table: &Table) -> Vec<ShapedIndex> {
+        let created_index = |name: &str| {
+            self.changes().find_map(|(i, c)| match c {
+                Change::CreateIndex { table: t, index } if *t == table.name && index.name == name => Some(i),
+                _ => None,
+            })
+        };
+        let created_constraint = |name: &str| {
+            self.changes().find_map(|(i, c)| match c {
+                Change::AddConstraint { table: t, constraint }
+                    if *t == table.name && constraint.name == name =>
+                {
+                    Some(i)
+                }
+                Change::CreateTable { table: t } if t.name == table.name => Some(i),
+                _ => None,
+            })
+        };
+        let mut out = Vec::new();
+        for index in table.indexes.values() {
+            if let Some(shape) = self.dialect.index_shape(index) {
+                out.push(ShapedIndex {
+                    name: index.name.clone(),
+                    shape,
+                    constraint: false,
+                    created_at: created_index(&index.name),
+                });
+            }
+        }
+        for c in table.constraints.values() {
+            if !matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+                continue;
+            }
+            if let Some(keys) = self.dialect.constraint_columns(c) {
+                out.push(ShapedIndex {
+                    name: c.name.clone(),
+                    shape: IndexShape {
+                        method: "btree".into(),
+                        unique: true,
+                        keys,
+                        include: Vec::new(),
+                        predicate: None,
+                    },
+                    constraint: true,
+                    created_at: created_constraint(&c.name),
+                });
+            }
+        }
+        out
+    }
+
+    /// Desired tables that the plan creates or changes an index or constraint on.
+    fn tables_with_new_indexes(&self) -> Vec<&Table> {
+        let names: BTreeSet<&QualifiedName> = self
+            .changes()
+            .filter_map(|(_, c)| match c {
+                Change::CreateIndex { table, .. } | Change::AddConstraint { table, .. } => Some(table),
+                _ => None,
+            })
+            .collect();
+        names.into_iter().filter_map(|n| self.desired.table(n)).collect()
     }
 }
 
@@ -363,6 +495,24 @@ pub static RULES: &[Rule] = &[
         check: d004_drop_enum,
     },
     Rule {
+        id: "D005",
+        name: "lossy-type-change",
+        category: Category::Destructive,
+        default_severity: Severity::Critical,
+        summary: "Changes a column type with a cast that can truncate or round existing values.",
+        covered_by_allow_destructive: false,
+        check: d005_lossy_type_change,
+    },
+    Rule {
+        id: "L001",
+        name: "table-rewrite-type-change",
+        category: Category::Locking,
+        default_severity: Severity::High,
+        summary: "Changes a column type in a way that rewrites the table under an ACCESS EXCLUSIVE lock.",
+        covered_by_allow_destructive: false,
+        check: l001_table_rewrite_type_change,
+    },
+    Rule {
         id: "L002",
         name: "non-concurrent-index",
         category: Category::Locking,
@@ -399,6 +549,35 @@ pub static RULES: &[Rule] = &[
         check: l005_index_backed_constraint,
     },
     Rule {
+        id: "L006",
+        name: "volatile-default-rewrite",
+        category: Category::Locking,
+        default_severity: Severity::High,
+        summary: "Adds a column with a volatile default to an existing table, which rewrites it.",
+        covered_by_allow_destructive: false,
+        check: l006_volatile_default,
+    },
+    Rule {
+        id: "L007",
+        name: "add-generated-column",
+        category: Category::Locking,
+        default_severity: Severity::High,
+        summary:
+            "Adds an identity, serial or stored generated column to an existing table, which rewrites it.",
+        covered_by_allow_destructive: false,
+        check: l007_add_generated_column,
+    },
+    Rule {
+        id: "L008",
+        name: "index-replace-window",
+        category: Category::Locking,
+        default_severity: Severity::High,
+        summary:
+            "Drops and re-creates an index in one transaction, blocking all access to the table meanwhile.",
+        covered_by_allow_destructive: false,
+        check: l008_index_replace_window,
+    },
+    Rule {
         id: "C001",
         name: "not-null-without-default",
         category: Category::Compatibility,
@@ -426,6 +605,25 @@ pub static RULES: &[Rule] = &[
         check: c003_drop_constraint,
     },
     Rule {
+        id: "C004",
+        name: "enum-value-same-tx",
+        category: Category::Compatibility,
+        default_severity: Severity::High,
+        summary: "Uses a new enum value in the same plan that adds it; Postgres rejects that.",
+        covered_by_allow_destructive: false,
+        check: c004_enum_value_same_tx,
+    },
+    Rule {
+        id: "C005",
+        name: "probable-rename",
+        category: Category::Compatibility,
+        default_severity: Severity::Medium,
+        summary:
+            "A dropped and a created table or column look alike: probably a rename, applied as drop + create.",
+        covered_by_allow_destructive: false,
+        check: c005_probable_rename,
+    },
+    Rule {
         id: "C006",
         name: "drop-identity",
         category: Category::Compatibility,
@@ -433,6 +631,51 @@ pub static RULES: &[Rule] = &[
         summary: "A column stops generating values; inserts that omit it may fail.",
         covered_by_allow_destructive: false,
         check: c006_drop_identity,
+    },
+    Rule {
+        id: "C007",
+        name: "type-change-may-fail",
+        category: Category::Compatibility,
+        default_severity: Severity::High,
+        summary: "Changes a column type with a cast that can reject existing values, failing the apply.",
+        covered_by_allow_destructive: false,
+        check: c007_type_change_may_fail,
+    },
+    Rule {
+        id: "P001",
+        name: "fk-without-index",
+        category: Category::Performance,
+        default_severity: Severity::Low,
+        summary: "A new foreign key has no index on its columns; deletes on the parent scan this table.",
+        covered_by_allow_destructive: false,
+        check: p001_fk_without_index,
+    },
+    Rule {
+        id: "P002",
+        name: "missing-primary-key",
+        category: Category::Performance,
+        default_severity: Severity::Low,
+        summary: "A new table has no primary key.",
+        covered_by_allow_destructive: false,
+        check: p002_missing_primary_key,
+    },
+    Rule {
+        id: "P003",
+        name: "redundant-index",
+        category: Category::Performance,
+        default_severity: Severity::Low,
+        summary: "An index is a leading prefix of another index; it costs writes and rarely helps reads.",
+        covered_by_allow_destructive: false,
+        check: p003_redundant_index,
+    },
+    Rule {
+        id: "P004",
+        name: "duplicate-index",
+        category: Category::Performance,
+        default_severity: Severity::Medium,
+        summary: "Two indexes (or an index and a constraint) have the same keys.",
+        covered_by_allow_destructive: false,
+        check: p004_duplicate_index,
     },
     Rule {
         id: "P005",
@@ -692,6 +935,379 @@ fn p005_drop_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
     }
 }
 
+fn d005_lossy_type_change(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AlterColumnType { table, column, from, to } = c else { continue };
+        if ctx.dialect.assess(c).lossy {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, column),
+                message: format!(
+                    "changing {table}.{column} from {from} to {to} can truncate or round existing values without an error"
+                ),
+                hint: Some(format!(
+                    "check that every value fits {to} first, or add a new column, copy and verify the data, then switch over"
+                )),
+            });
+        }
+    }
+}
+
+fn l001_table_rewrite_type_change(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AlterColumnType { table, column, from, to } = c else { continue };
+        if ctx.dialect.assess(c).rewrites_table {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, column),
+                message: format!(
+                    "changing {table}.{column} from {from} to {to} rewrites the whole table and its indexes under an ACCESS EXCLUSIVE lock"
+                ),
+                hint: Some(
+                    "add a new column, backfill it in batches, switch the application over, then drop the old column"
+                        .into(),
+                ),
+            });
+        }
+    }
+}
+
+fn l006_volatile_default(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AddColumn { table, column } = c else { continue };
+        let Some(default) = &column.default else { continue };
+        if ctx.existing(table) && ctx.dialect.assess(c).volatile_default {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, &column.name),
+                message: format!(
+                    "the default {default} of new column {table}.{} is evaluated for every existing row, which rewrites {table} under an ACCESS EXCLUSIVE lock",
+                    column.name
+                ),
+                hint: Some(
+                    "add the column without a default (or with a constant one), backfill it in batches, then set the default"
+                        .into(),
+                ),
+            });
+        }
+    }
+}
+
+fn generates_values(column: &Column) -> bool {
+    column.identity.is_some()
+        || column.serial
+        || column.generated.as_deref().is_some_and(|g| !g.ends_with("VIRTUAL"))
+}
+
+fn l007_add_generated_column(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AddColumn { table, column } = c else { continue };
+        if ctx.existing(table) && generates_values(column) {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, &column.name),
+                message: format!(
+                    "adding {table}.{} computes a value for every existing row, which rewrites {table} under an ACCESS EXCLUSIVE lock",
+                    column.name
+                ),
+                hint: Some(
+                    "add a plain column, backfill it in batches, then attach the identity or default to it".into(),
+                ),
+            });
+        }
+    }
+}
+
+fn l008_index_replace_window(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::DropIndex { table, index } = c else { continue };
+        let recreated = ctx.any_change(
+            |c| matches!(c, Change::CreateIndex { table: t, index: x } if t == table && x.name == index.name),
+        );
+        if recreated && ctx.existing(table) {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, &index.name),
+                message: format!(
+                    "DROP INDEX {} takes an ACCESS EXCLUSIVE lock on {table} that the transaction holds while the new definition is built: reads and writes wait for the whole rebuild",
+                    index.name
+                ),
+                hint: Some(
+                    "build the new definition under a new name with CREATE INDEX CONCURRENTLY, drop the old one with DROP INDEX CONCURRENTLY, and use the new name in the desired schema".into(),
+                ),
+            });
+        }
+    }
+}
+
+/// Every expression the plan's DDL evaluates: defaults, constraint and index definitions.
+fn plan_expressions<'a>(ctx: &'a AnalysisContext<'a>) -> Vec<(usize, &'a str)> {
+    let mut out: Vec<(usize, &str)> = Vec::new();
+    for (i, c) in ctx.changes() {
+        match c {
+            Change::SetDefault { default, .. } => out.push((i, default)),
+            Change::AddColumn { column, .. } => {
+                out.extend(column.default.as_deref().map(|d| (i, d)));
+                out.extend(column.generated.as_deref().map(|g| (i, g)));
+            }
+            Change::CreateTable { table } => {
+                for col in &table.columns {
+                    out.extend(col.default.as_deref().map(|d| (i, d)));
+                    out.extend(col.generated.as_deref().map(|g| (i, g)));
+                }
+                out.extend(table.constraints.values().map(|k| (i, k.definition.as_str())));
+            }
+            Change::AddConstraint { constraint, .. } => out.push((i, &constraint.definition)),
+            Change::CreateIndex { index, .. } => out.push((i, &index.definition)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn c004_enum_value_same_tx(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    let expressions = plan_expressions(ctx);
+    for (_, c) in ctx.changes() {
+        let Change::AddEnumValue { name, value, .. } = c else { continue };
+        // Engines print enum literals as '<value>'::<type>.
+        let literal = format!("'{}'::", value.replace('\'', "''"));
+        for (step, expr) in &expressions {
+            if expr.contains(&literal) && expr.contains(&name.name) {
+                out.push(Draft {
+                    step: Some(*step),
+                    object: name.to_string(),
+                    message: format!(
+                        "uses the enum value '{value}' of {name} in the same transaction that adds it; Postgres refuses that and the apply fails"
+                    ),
+                    hint: Some(
+                        "apply in two steps: first only the new enum value, then the change that uses it".into(),
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn column_signature(t: &Table) -> BTreeSet<(&str, &str)> {
+    t.columns.iter().map(|c| (c.name.as_str(), c.data_type.as_str())).collect()
+}
+
+fn c005_probable_rename(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    // Tables: same schema and exactly the same columns.
+    let created: Vec<&Table> = ctx
+        .changes()
+        .filter_map(|(_, c)| match c {
+            Change::CreateTable { table } => ctx.desired.table(&table.name).or(Some(table)),
+            _ => None,
+        })
+        .collect();
+    let mut used_tables = BTreeSet::new();
+    for (i, c) in ctx.changes() {
+        let Change::DropTable { name } = c else { continue };
+        let Some(old) = ctx.current.table(name) else { continue };
+        let candidate = created.iter().find(|new| {
+            new.name.schema == name.schema
+                && !used_tables.contains(&new.name)
+                && !old.columns.is_empty()
+                && column_signature(new) == column_signature(old)
+        });
+        if let Some(new) = candidate {
+            used_tables.insert(new.name.clone());
+            out.push(Draft {
+                step: Some(i),
+                object: name.to_string(),
+                message: format!(
+                    "{name} is dropped and {} created with the same columns; if it is a rename, all rows are lost",
+                    new.name
+                ),
+                hint: Some(format!("run ALTER TABLE {name} RENAME TO {} by hand before applying", new.name.name)),
+            });
+        }
+    }
+    // Columns: on one table, a dropped and an added column of the same type.
+    let mut used_columns = BTreeSet::new();
+    for (i, c) in ctx.changes() {
+        let Change::DropColumn { table, column } = c else { continue };
+        let Some(old) = ctx.current.table(table).and_then(|t| t.column(column)) else { continue };
+        let added = ctx.changes().find_map(|(_, c)| match c {
+            Change::AddColumn { table: t, column: new }
+                if t == table
+                    && new.data_type == old.data_type
+                    && !used_columns.contains(&(t.clone(), new.name.clone())) =>
+            {
+                Some(new)
+            }
+            _ => None,
+        });
+        if let Some(new) = added {
+            used_columns.insert((table.clone(), new.name.clone()));
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, column),
+                message: format!(
+                    "{table}.{column} is dropped and {table}.{} added with the same type ({}); if it is a rename, the column's data is lost",
+                    new.name, new.data_type
+                ),
+                hint: Some(format!(
+                    "run ALTER TABLE {table} RENAME COLUMN {column} TO {} by hand before applying",
+                    new.name
+                )),
+            });
+        }
+    }
+}
+
+fn c007_type_change_may_fail(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AlterColumnType { table, column, from, to } = c else { continue };
+        let traits = ctx.dialect.assess(c);
+        // A lossy cast is already reported, more severely, by D005.
+        if traits.may_fail && !traits.lossy {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, column),
+                message: format!(
+                    "converting {table}.{column} from {from} to {to} fails, and the apply rolls back, if any existing value doesn't convert"
+                ),
+                hint: Some(format!("check that every value converts to {to} before applying")),
+            });
+        }
+    }
+}
+
+fn covers(keys: &[String], columns: &[String]) -> bool {
+    keys.len() >= columns.len() && {
+        let lead: BTreeSet<&String> = keys[..columns.len()].iter().collect();
+        lead == columns.iter().collect()
+    }
+}
+
+fn p001_fk_without_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::AddConstraint { table, constraint } = c else { continue };
+        if constraint.kind != ConstraintKind::ForeignKey {
+            continue;
+        }
+        let (Some(columns), Some(desired)) =
+            (ctx.dialect.constraint_columns(constraint), ctx.desired.table(table))
+        else {
+            continue;
+        };
+        let covered = ctx.shaped_indexes(desired).iter().any(|ix| {
+            ix.shape.method == "btree" && ix.shape.predicate.is_none() && covers(&ix.shape.keys, &columns)
+        });
+        if !covered {
+            out.push(Draft {
+                step: Some(i),
+                object: member(table, &constraint.name),
+                message: format!(
+                    "no index on {table} ({}) backs foreign key {}; deleting or updating a referenced row scans {table}",
+                    columns.join(", "),
+                    constraint.name
+                ),
+                hint: Some(format!(
+                    "add CREATE INDEX ON {table} ({}) to the desired schema",
+                    columns.join(", ")
+                )),
+            });
+        }
+    }
+}
+
+fn p002_missing_primary_key(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::CreateTable { table } = c else { continue };
+        let t = ctx.desired.table(&table.name).unwrap_or(table);
+        if !t.constraints.values().any(|k| k.kind == ConstraintKind::PrimaryKey) {
+            out.push(Draft {
+                step: Some(i),
+                object: table.name.to_string(),
+                message: format!(
+                    "{} has no primary key; logical replication, many tools and row-level updates need one",
+                    table.name
+                ),
+                hint: Some("add a primary key, for example an identity column".into()),
+            });
+        }
+    }
+}
+
+/// Which of two equivalent indexes is the one to drop: the plain index rather than a
+/// constraint, the non-unique one, the one this plan creates, then the later name.
+fn pick_droppable<'a>(a: &'a ShapedIndex, b: &'a ShapedIndex) -> &'a ShapedIndex {
+    let rank = |x: &ShapedIndex| (!x.constraint, !x.shape.unique, x.created_at.is_some(), x.name.clone());
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn same_shape(a: &IndexShape, b: &IndexShape) -> bool {
+    a.method == b.method && a.keys == b.keys && a.include == b.include && a.predicate == b.predicate
+}
+
+fn p003_redundant_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for table in ctx.tables_with_new_indexes() {
+        let shaped = ctx.shaped_indexes(table);
+        for short in shaped.iter().filter(|x| !x.constraint && !x.shape.unique && x.shape.method == "btree") {
+            let wider = shaped.iter().find(|long| {
+                long.name != short.name
+                    && long.shape.method == "btree"
+                    && long.shape.predicate == short.shape.predicate
+                    && long.shape.keys.len() > short.shape.keys.len()
+                    && long.shape.keys.starts_with(&short.shape.keys)
+                    && (short.created_at.is_some() || long.created_at.is_some())
+            });
+            if let Some(long) = wider {
+                out.push(Draft {
+                    step: short.created_at.or(long.created_at),
+                    object: member(&table.name, &short.name),
+                    message: format!(
+                        "index {} ({}) is a leading prefix of {} ({}), which serves the same lookups",
+                        short.name,
+                        short.shape.keys.join(", "),
+                        long.name,
+                        long.shape.keys.join(", ")
+                    ),
+                    hint: Some(format!("drop {} from the desired schema", short.name)),
+                });
+            }
+        }
+    }
+}
+
+fn p004_duplicate_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for table in ctx.tables_with_new_indexes() {
+        let shaped = ctx.shaped_indexes(table);
+        let mut reported = BTreeSet::new();
+        for (n, a) in shaped.iter().enumerate() {
+            for b in &shaped[n + 1..] {
+                if !same_shape(&a.shape, &b.shape) || (a.created_at.is_none() && b.created_at.is_none()) {
+                    continue;
+                }
+                let drop = pick_droppable(a, b);
+                let keep = if std::ptr::eq(drop, a) { b } else { a };
+                if drop.constraint || !reported.insert(drop.name.clone()) {
+                    continue;
+                }
+                out.push(Draft {
+                    step: drop.created_at.or(keep.created_at),
+                    object: member(&table.name, &drop.name),
+                    message: format!(
+                        "index {} has the same keys ({}) as {} {}",
+                        drop.name,
+                        drop.shape.keys.join(", "),
+                        if keep.constraint { "constraint" } else { "index" },
+                        keep.name
+                    ),
+                    hint: Some(format!("drop {} from the desired schema", drop.name)),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,9 +1348,62 @@ mod tests {
         }
     }
 
+    /// A dialect with fixed answers: `traits` for every type change and added column, and a
+    /// minimal reader for `... USING method (a, b)` and `KIND (a, b)` definitions.
+    struct TestDialect {
+        traits: ChangeTraits,
+    }
+
+    impl Dialect for TestDialect {
+        fn render(&self, _: &Change) -> Vec<String> {
+            vec![]
+        }
+
+        fn render_database(&self, _: &Database) -> String {
+            String::new()
+        }
+
+        fn assess(&self, change: &Change) -> ChangeTraits {
+            match change {
+                Change::AlterColumnType { .. } | Change::AddColumn { .. } => self.traits,
+                _ => ChangeTraits::default(),
+            }
+        }
+
+        fn index_shape(&self, index: &Index) -> Option<IndexShape> {
+            let d = &index.definition;
+            let after = &d[d.find(" USING ")? + 7..];
+            let (method, rest) = after.split_once(' ')?;
+            let keys = rest.trim_start_matches('(').split(')').next()?;
+            Some(IndexShape {
+                method: method.into(),
+                unique: d.starts_with("CREATE UNIQUE"),
+                keys: keys.split(", ").map(String::from).collect(),
+                include: vec![],
+                predicate: d.split_once(" WHERE ").map(|(_, p)| p.to_string()),
+            })
+        }
+
+        fn constraint_columns(&self, c: &Constraint) -> Option<Vec<String>> {
+            let cols = c.definition.split_once('(')?.1.split(')').next()?;
+            Some(cols.split(", ").map(String::from).collect())
+        }
+    }
+
     fn run(current: &Database, changes: Vec<Change>, cfg: &AnalysisConfig) -> Report {
+        run_with(current, &Database::default(), ChangeTraits::default(), changes, cfg)
+    }
+
+    fn run_with(
+        current: &Database,
+        desired: &Database,
+        traits: ChangeTraits,
+        changes: Vec<Change>,
+        cfg: &AnalysisConfig,
+    ) -> Report {
         let plan = plan(changes);
-        analyze(&AnalysisContext { current, desired: &Database::default(), plan: &plan }, cfg)
+        let dialect = TestDialect { traits };
+        analyze(&AnalysisContext { current, desired, plan: &plan, dialect: &dialect }, cfg)
     }
 
     fn ids(r: &Report) -> Vec<&'static str> {
@@ -753,6 +1422,240 @@ mod tests {
         db(vec![table("t")])
     }
 
+    fn idx_on(table: &str, name: &str, cols: &str) -> Index {
+        Index {
+            name: name.into(),
+            definition: format!("CREATE INDEX {name} ON public.{table} USING btree ({cols})"),
+        }
+    }
+
+    fn type_change() -> Change {
+        Change::AlterColumnType { table: qn("t"), column: "id".into(), from: "a".into(), to: "b".into() }
+    }
+
+    #[test]
+    fn type_change_rules_follow_the_dialect() {
+        let t = |rewrites_table, lossy, may_fail| ChangeTraits {
+            rewrites_table,
+            lossy,
+            may_fail,
+            ..Default::default()
+        };
+        let cfg = AnalysisConfig::default();
+        let ids_for =
+            |traits| ids(&run_with(&existing(), &Database::default(), traits, vec![type_change()], &cfg));
+        assert!(ids_for(t(false, false, false)).is_empty());
+        assert_eq!(ids_for(t(true, false, false)), ["L001"]);
+        assert_eq!(ids_for(t(true, false, true)), ["L001", "C007"]);
+        // Lossy is reported by D005 alone, not also as "may fail".
+        assert_eq!(ids_for(t(true, true, true)), ["D005", "L001"]);
+        // The conservative default reports a rewrite that may fail.
+        let conservative = ChangeTraits::conservative(&type_change());
+        assert!(conservative.rewrites_table && conservative.may_fail && !conservative.lossy);
+    }
+
+    #[test]
+    fn columns_that_rewrite_the_table() {
+        let volatile = ChangeTraits { volatile_default: true, rewrites_table: true, ..Default::default() };
+        let mut uuid = Column::new("token", "uuid");
+        uuid.default = Some("gen_random_uuid()".into());
+        let add = |table: &str, column: Column| Change::AddColumn { table: qn(table), column };
+        let cfg = AnalysisConfig::default();
+        let r = run_with(&existing(), &Database::default(), volatile, vec![add("t", uuid.clone())], &cfg);
+        assert_eq!(ids(&r), ["L006"]);
+        let r = run_with(&existing(), &Database::default(), volatile, vec![add("new_table", uuid)], &cfg);
+        assert!(r.is_empty());
+
+        let mut identity = Column::new("n", "bigint");
+        identity.identity = Some(Identity::Always);
+        let mut serial = Column::new("s", "integer");
+        serial.serial = true;
+        let mut stored = Column::new("g", "integer");
+        stored.generated = Some("((id * 2)) STORED".into());
+        let mut virt = Column::new("v", "integer");
+        virt.generated = Some("((id * 2)) VIRTUAL".into());
+        let r = run(
+            &existing(),
+            [identity, serial, stored, virt].into_iter().map(|c| add("t", c)).collect(),
+            &cfg,
+        );
+        assert_eq!(ids(&r), ["L007", "L007", "L007"]);
+    }
+
+    #[test]
+    fn index_replacement_holds_an_exclusive_lock() {
+        let r = run(
+            &existing(),
+            vec![
+                Change::DropIndex { table: qn("t"), index: index("i") },
+                Change::CreateIndex { table: qn("t"), index: index("i") },
+            ],
+            &AnalysisConfig::default(),
+        );
+        assert_eq!(ids(&r), ["L008", "L002"]);
+    }
+
+    #[test]
+    fn new_enum_values_cannot_be_used_in_the_same_plan() {
+        let add_value = Change::AddEnumValue {
+            name: qn("status"),
+            value: "shipped".into(),
+            position: crate::diff::EnumPosition::End,
+        };
+        let set_default = Change::SetDefault {
+            table: qn("t"),
+            column: "s".into(),
+            default: "'shipped'::public.status".into(),
+        };
+        let other_default = Change::SetDefault {
+            table: qn("t"),
+            column: "s".into(),
+            default: "'paid'::public.status".into(),
+        };
+        let r = run(&existing(), vec![add_value.clone(), set_default], &AnalysisConfig::default());
+        assert_eq!(ids(&r), ["C004"]);
+        assert_eq!(r.findings[0].step, Some(1));
+        let r = run(&existing(), vec![add_value, other_default], &AnalysisConfig::default());
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn renames_are_detected() {
+        let mut old = table("customers");
+        old.columns.push(Column::new("full_name", "text"));
+        let mut new = table("clients");
+        new.columns.push(Column::new("full_name", "text"));
+        let mut other = table("invoices");
+        other.columns.push(Column::new("total", "numeric"));
+        let current = db(vec![old.clone(), table("t")]);
+        let mut t = table("t");
+        t.columns.push(Column::new("name", "text"));
+        let current = {
+            let mut c = current;
+            c.schemas.get_mut("public").unwrap().tables.insert("t".into(), t);
+            c
+        };
+        let r = run(
+            &current,
+            vec![
+                Change::CreateTable { table: other },
+                Change::CreateTable { table: new },
+                Change::DropColumn { table: qn("t"), column: "name".into() },
+                Change::AddColumn { table: qn("t"), column: Column::new("display_name", "text") },
+                Change::AddColumn { table: qn("t"), column: Column::new("age", "integer") },
+                Change::DropTable { name: qn("customers") },
+            ],
+            &AnalysisConfig::default(),
+        );
+        let renames: Vec<&str> =
+            r.findings.iter().filter(|f| f.rule == "C005").map(|f| f.message.as_str()).collect();
+        assert_eq!(renames.len(), 2, "{renames:?}");
+        assert!(renames[0].contains("public.t.name is dropped and public.t.display_name added"));
+        assert!(renames[1].contains("public.customers is dropped and public.clients created"));
+        assert!(r
+            .findings
+            .iter()
+            .any(|f| f.rule == "C005" && f.hint.as_deref().unwrap().contains("RENAME TO clients")));
+    }
+
+    fn orders(indexes: &[(&str, &str)], constraints: &[(&str, ConstraintKind, &str)]) -> Table {
+        let mut t = table("orders");
+        t.columns.push(Column::new("user_id", "bigint"));
+        for (name, cols) in indexes {
+            t.indexes.insert(name.to_string(), idx_on("orders", name, cols));
+        }
+        for (name, kind, def) in constraints {
+            t.constraints.insert(name.to_string(), constraint(name, *kind, def));
+        }
+        t
+    }
+
+    const FK: (&str, ConstraintKind, &str) = (
+        "orders_user_id_fkey",
+        ConstraintKind::ForeignKey,
+        "FOREIGN KEY (user_id) REFERENCES public.users(id)",
+    );
+    const PK: (&str, ConstraintKind, &str) = ("orders_pkey", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)");
+
+    fn analyze_desired(current: &Database, desired: Table, changes: Vec<Change>) -> Report {
+        run_with(current, &db(vec![desired]), ChangeTraits::default(), changes, &AnalysisConfig::default())
+    }
+
+    #[test]
+    fn foreign_keys_need_an_index() {
+        let add_fk =
+            || Change::AddConstraint { table: qn("orders"), constraint: constraint(FK.0, FK.1, FK.2) };
+        let current = db(vec![orders(&[], &[PK])]);
+        let r = analyze_desired(&current, orders(&[], &[PK, FK]), vec![add_fk()]);
+        assert_eq!(ids(&r), ["L004", "P001"]);
+        // A composite index with user_id first covers it, one with user_id second doesn't.
+        let r = analyze_desired(&current, orders(&[("i", "user_id, created_at")], &[PK, FK]), vec![add_fk()]);
+        assert_eq!(ids(&r), ["L004"]);
+        let r = analyze_desired(&current, orders(&[("i", "created_at, user_id")], &[PK, FK]), vec![add_fk()]);
+        assert_eq!(ids(&r), ["L004", "P001"]);
+        // Existing foreign keys are left alone.
+        let r = analyze_desired(&current, orders(&[], &[PK, FK]), vec![]);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn new_tables_need_a_primary_key() {
+        let without = orders(&[], &[]);
+        let r = analyze_desired(
+            &Database::default(),
+            without.clone(),
+            vec![Change::CreateTable { table: without }],
+        );
+        assert_eq!(ids(&r), ["P002"]);
+        let with = orders(&[], &[PK]);
+        let r =
+            analyze_desired(&Database::default(), with.clone(), vec![Change::CreateTable { table: with }]);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn redundant_and_duplicate_indexes() {
+        let create = |name: &str, cols: &str| Change::CreateIndex {
+            table: qn("orders"),
+            index: idx_on("orders", name, cols),
+        };
+        let current = db(vec![orders(&[("by_user", "user_id")], &[PK])]);
+
+        // A new wider index makes the existing one redundant.
+        let desired = orders(&[("by_user", "user_id"), ("by_user_date", "user_id, created_at")], &[PK]);
+        let r = analyze_desired(&current, desired, vec![create("by_user_date", "user_id, created_at")]);
+        assert_eq!(ids(&r), ["L002", "P003"]);
+        assert_eq!(r.findings[1].object, "public.orders.by_user");
+
+        // An exact duplicate of an existing index, and of the primary key.
+        let desired = orders(&[("by_user", "user_id"), ("by_user2", "user_id"), ("by_id", "id")], &[PK]);
+        let r =
+            analyze_desired(&current, desired, vec![create("by_user2", "user_id"), create("by_id", "id")]);
+        let dups: Vec<&str> =
+            r.findings.iter().filter(|f| f.rule == "P004").map(|f| f.object.as_str()).collect();
+        assert_eq!(dups, ["public.orders.by_user2", "public.orders.by_id"]);
+        assert!(r.findings.iter().any(|f| f.rule == "P004" && f.message.contains("constraint orders_pkey")));
+
+        // Different predicates or methods are not duplicates; pre-existing pairs are not reported.
+        let current = db(vec![orders(&[("a", "user_id"), ("b", "user_id")], &[PK])]);
+        let desired = orders(&[("a", "user_id"), ("b", "user_id")], &[PK]);
+        assert!(analyze_desired(&current, desired, vec![]).is_empty());
+        let mut desired = orders(&[("a", "user_id")], &[PK]);
+        desired.indexes.insert(
+            "p".into(),
+            Index {
+                name: "p".into(),
+                definition: "CREATE INDEX p ON public.orders USING btree (user_id) WHERE (x)".into(),
+            },
+        );
+        let r = analyze_desired(
+            &db(vec![orders(&[("a", "user_id")], &[PK])]),
+            desired.clone(),
+            vec![Change::CreateIndex { table: qn("orders"), index: desired.indexes["p"].clone() }],
+        );
+        assert_eq!(ids(&r), ["L002"]);
+    }
+
     #[test]
     fn destructive_rules_match_is_destructive() {
         let changes = vec![
@@ -765,8 +1668,10 @@ mod tests {
         let r = run(&existing(), changes, &AnalysisConfig::default());
         assert_eq!(ids(&r), ["D001", "D002", "D003", "D004"]);
         assert!(r.findings.iter().all(|f| f.severity == Severity::Critical && !f.allowed));
+        // Exactly the rules for changes that need --allow-destructive are covered by it.
         for rule in RULES {
-            assert_eq!(rule.covered_by_allow_destructive, rule.id.starts_with('D'), "{}", rule.id);
+            let covered = ["D001", "D002", "D003", "D004"].contains(&rule.id);
+            assert_eq!(rule.covered_by_allow_destructive, covered, "{}", rule.id);
         }
     }
 
@@ -851,7 +1756,8 @@ mod tests {
                 .collect(),
             &AnalysisConfig::default(),
         );
-        assert!(r.is_empty(), "{:?}", r.findings);
+        // No C001; the identity column is reported as a rewrite instead.
+        assert_eq!(ids(&r), ["L007"], "{:?}", r.findings);
     }
 
     #[test]
@@ -876,7 +1782,7 @@ mod tests {
             &AnalysisConfig::default(),
         );
         // Only the lock rules for re-creating the index and FK remain.
-        assert_eq!(ids(&r), ["L002", "L004"]);
+        assert_eq!(ids(&r), ["L008", "L002", "L004"]);
     }
 
     #[test]

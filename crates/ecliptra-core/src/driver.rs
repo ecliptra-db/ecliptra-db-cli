@@ -1,9 +1,10 @@
 //! Traits every database engine implements.
 
+use crate::analyze::{ChangeTraits, IndexShape};
 use crate::diff::Change;
 use crate::error::Result;
 use crate::migrate::{AppliedMigration, MigrationDir};
-use crate::model::Database;
+use crate::model::{Constraint, Database, Index};
 use crate::plan::Plan;
 use async_trait::async_trait;
 use serde::Serialize;
@@ -16,6 +17,23 @@ pub trait Dialect: Send + Sync {
 
     /// Renders a whole database as a re-appliable SQL script.
     fn render_database(&self, db: &Database) -> String;
+
+    /// Engine-specific facts about `change` for the plan analysis: whether a type change
+    /// rewrites the table or can lose or reject data, whether a default is volatile.
+    fn assess(&self, change: &Change) -> ChangeTraits {
+        ChangeTraits::conservative(change)
+    }
+
+    /// Reads an index definition. `None` when it can't be read; the index is then left out
+    /// of the index rules.
+    fn index_shape(&self, _index: &Index) -> Option<IndexShape> {
+        None
+    }
+
+    /// Key columns of a primary key, unique or foreign key constraint.
+    fn constraint_columns(&self, _constraint: &Constraint) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// A named piece of desired-state SQL (usually one file).

@@ -46,7 +46,15 @@ Analysis: 3 issue(s): 1 critical, 2 high  (mode: warn)
 
 Set the mode with `--analysis <mode>` (env `ECLIPTRA_ANALYSIS`, config `analysis.mode`) and
 the threshold with `--fail-on <severity>` (env `ECLIPTRA_FAIL_ON`, config `analysis.fail_on`)
-on `plan`, `apply` and `check`.
+on `plan`, `apply`, `check` and `analyze`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `plan`, `apply`, `check` | Analyze the plan with the configured mode and print the findings after it. |
+| `analyze` | Print only the findings, without the SQL. Its mode defaults to `fail` whatever `analysis.mode` says, so it fits a CI step: `ecliptra analyze` exits 3 on problems. Takes `--format text\|json`, `--allow-destructive`, `--analysis`, `--fail-on`. |
+| `rules` | List every rule with its category, default and configured severity. Reads only the `[analysis]` section, so it needs no database. Takes `--format text\|json`. |
 
 Exit codes:
 
@@ -71,7 +79,7 @@ printed, marked `(allowed)`, but never fail it. You opt in once, not twice. `pla
 | `critical` | Data is lost permanently. | Dropped table or column. |
 | `high` | Production impact while the change runs (a long `ACCESS EXCLUSIVE` lock, a full table rewrite), or a statement likely to fail on existing data. | Index built without `CONCURRENTLY`, `SET NOT NULL` on a big table. |
 | `medium` | Can break applications or slow queries down; the data and the apply itself are safe. | Dropped index, dropped default. |
-| `low` | Schema-design advice. | (Rules arrive in a later version.) |
+| `low` | Schema-design advice. | Foreign key without an index, table without a primary key. |
 
 The severity says how bad the worst realistic outcome is, not how likely it is. Change it
 per rule in the [configuration](#configuration).
@@ -129,8 +137,12 @@ reason = "column retired in RFC-12"   # required
 ## Rules
 
 Rule IDs are stable and never reused. The letter is the category: **D**estructive,
-**L**ocking, **C**ompatibility, **P**erformance. Gaps in the numbering are rules planned for
-a later version (see `docs/design/diff-analysis.md`).
+**L**ocking, **C**ompatibility, **P**erformance. `ecliptra rules` lists them all.
+
+Rules that depend on the engine (which casts lose data or rewrite the table, which defaults
+are volatile, how to read index definitions) ask the driver's dialect. When a dialect can't
+answer, the analysis assumes the worse case for type changes and defaults, and skips the
+index rules.
 
 Ecliptra applies a plan inside one transaction, so the online alternatives below
 (`CONCURRENTLY`, `NOT VALID` + `VALIDATE`) are steps you run by hand **before** `apply`.
@@ -174,6 +186,46 @@ rename, run `ALTER TABLE t RENAME COLUMN old TO new` by hand first.
 
 Postgres refuses to drop a type that columns still use, so this normally comes with
 D003 or D002 for those columns.
+
+
+### D005 lossy-type-change
+
+**Default:** critical · *Not* covered by `--allow-destructive`
+
+**Fires on:** a column type change whose cast can change existing values without an error.
+
+Ecliptra converts with `USING col::new_type`, an explicit cast, and explicit casts truncate
+instead of failing: `'abcdef'::varchar(3)` is `'abc'`. Examples:
+
+| From | To | What happens |
+|---|---|---|
+| `varchar(200)`, `text` | `varchar(100)`, `char(n)` | longer strings are cut |
+| `numeric(10,4)` | `numeric(10,2)` | values are rounded |
+| `numeric`, `real`, `double precision` | `integer` types | fractions are rounded away |
+| `double precision` | `real` | precision is lost |
+| `bigint`, `integer` | `double precision`, `real` | large values lose digits |
+| `timestamp`, `timestamptz` | `date`, or a lower precision | the time part is lost or rounded |
+
+Check that every value fits first (`SELECT count(*) FROM t WHERE length(col) > 100`), or
+add a new column, copy and verify the data, and then switch over. The decision is made by
+the engine's dialect; for Postgres see `crates/ecliptra-postgres/src/assess.rs`.
+
+### L001 table-rewrite-type-change
+
+**Default:** high
+
+**Fires on:** a column type change that Postgres can't do in place.
+
+The whole table and all its indexes are rewritten while an `ACCESS EXCLUSIVE` lock blocks
+every read and write. On a large table that is an outage.
+
+These changes are done in place and don't fire: `varchar(n)` to a larger `varchar(m)`, to
+`varchar` or to `text`; `text` to `varchar`; `numeric(p,s)` to `numeric(p2,s)` with
+`p2 >= p`, or to `numeric`; increasing a `timestamp`/`time` precision. Everything else
+rewrites, including `integer` to `bigint`.
+
+Safer: add a column of the new type, backfill it in batches, switch the application over,
+then drop the old column.
 
 ### L002 non-concurrent-index
 
@@ -257,12 +309,56 @@ ALTER TABLE public.users ADD CONSTRAINT users_email_key UNIQUE USING INDEX users
 
 Exclusion constraints have no online alternative; apply them in a maintenance window.
 
+
+### L006 volatile-default-rewrite
+
+**Default:** high
+
+**Fires on:** a new column on an existing table whose default is volatile, such as
+`gen_random_uuid()`, `random()`, `clock_timestamp()` or `nextval(...)`.
+
+Since Postgres 11 a constant or stable default (`true`, `'new'`, `now()`) is stored once and
+costs nothing. A volatile default must be computed for every row, so the table is rewritten
+under an `ACCESS EXCLUSIVE` lock.
+
+Unknown functions, including your own, count as volatile, so this can over-report;
+override the rule or add an ignore when you know better.
+
+Safer: add the column without a default (or with a constant one), backfill it in batches,
+then set the default.
+
+### L007 add-generated-column
+
+**Default:** high
+
+**Fires on:** a new identity, `serial` or stored generated column on an existing table.
+
+A value is computed for every existing row, which rewrites the table under an
+`ACCESS EXCLUSIVE` lock. (Virtual generated columns, Postgres 18+, don't fire.)
+
+Safer: add a plain column, backfill it in batches, then attach the identity
+(`ALTER COLUMN ... ADD GENERATED ... AS IDENTITY`, which doesn't rewrite) or the default.
+
+### L008 index-replace-window
+
+**Default:** high
+
+**Fires on:** an index on an existing table that the plan drops and re-creates under the same
+name because its definition changed.
+
+`DROP INDEX` takes an `ACCESS EXCLUSIVE` lock on the table, and because the plan is one
+transaction the lock is held while the new definition is built (L002 also fires for the
+build). Reads and writes wait for the whole rebuild.
+
+Safer: build the new definition under a new name with `CREATE INDEX CONCURRENTLY`, drop the
+old one with `DROP INDEX CONCURRENTLY`, and use the new name in the desired schema.
+
 ### C001 not-null-without-default
 
 **Default:** high
 
 **Fires on:** a new `NOT NULL` column without a default (and not identity, serial or
-generated) on a table that already exists.
+generated, which L007 covers) on a table that already exists.
 
 Postgres can't fill existing rows, so the statement fails as soon as the table has any row.
 Give the column a default, or add it nullable, backfill it, and set `NOT NULL` in a later
@@ -288,6 +384,33 @@ Not reported for constraints of tables the plan drops.
 The database stops enforcing the rule (uniqueness, referential integrity, a check), so bad
 data can get in unnoticed. Make sure nothing relies on it.
 
+
+### C004 enum-value-same-tx
+
+**Default:** high
+
+**Fires on:** a plan that adds an enum value and also uses it: in a default, a check
+constraint, a partial index predicate or a generated column.
+
+Postgres refuses this (`unsafe use of new value ... New enum values must be committed before
+they can be used`), so the apply fails and rolls back. Apply in two steps: first only the
+new value, then the change that uses it.
+
+### C005 probable-rename
+
+**Default:** medium
+
+**Fires on:**
+
+- a dropped table and a created table in the same schema with exactly the same columns
+  (names and types), or
+- a dropped column and an added column of the same type on the same table.
+
+Ecliptra can't tell a rename from drop + create, so a rename loses the data. This finding
+comes together with D002 or D003 and names the likely new name. If it is a rename, run
+`ALTER TABLE ... RENAME` by hand first; the plan then has nothing to do. If it isn't, ignore
+the finding for that object.
+
 ### C006 drop-identity
 
 **Default:** medium
@@ -296,6 +419,61 @@ data can get in unnoticed. Make sure nothing relies on it.
 
 The column stops generating values. Inserts that omit it store NULL, or fail if the column
 is `NOT NULL`. Deploy application code that supplies the value first.
+
+
+### C007 type-change-may-fail
+
+**Default:** high
+
+**Fires on:** a column type change whose cast can reject existing values: narrowing integers
+(`bigint` to `integer`), parsing text (`text` to `integer`, `uuid`, an enum), reducing the
+integer digits of a `numeric`, and conversions the dialect doesn't know.
+
+If any row doesn't convert, the statement fails and the whole apply rolls back. Not reported
+when D005 already reports the change. Check the data first, for example
+`SELECT col FROM t WHERE col !~ '^[0-9]+$'`.
+
+### P001 fk-without-index
+
+**Default:** low
+
+**Fires on:** a foreign key added by the plan whose columns are not the leading columns of
+any plain (non-partial) btree index, primary key or unique constraint of its table.
+
+Deleting or updating a row of the referenced table must find the referencing rows; without
+an index that is a scan of the whole table, often under lock, for every such row. Add
+`CREATE INDEX ON child (fk_columns)` to the desired schema, unless the referenced rows never
+change.
+
+### P002 missing-primary-key
+
+**Default:** low
+
+**Fires on:** a table created by the plan without a primary key.
+
+Logical replication can't replicate its updates and deletes, many tools need one, and rows
+can't be addressed reliably. Add one, for example
+`id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`.
+
+### P003 redundant-index
+
+**Default:** low
+
+**Fires on:** a non-unique btree index whose columns are a leading prefix of another btree
+index with the same predicate, when the plan creates either of them. Example:
+`(user_id)` next to `(user_id, created_at)`.
+
+The wider index serves the same lookups, so the narrow one only costs writes and space.
+Drop it from the desired schema, unless you measured that its smaller size matters.
+
+### P004 duplicate-index
+
+**Default:** medium
+
+**Fires on:** two indexes, or an index and a primary key or unique constraint, with the same
+method, keys, covering columns and predicate, when the plan creates one of them. The finding
+names the one to drop: a plain index rather than a constraint, a non-unique one rather than
+a unique one, the new one rather than the existing one.
 
 ### P005 drop-index
 

@@ -70,6 +70,9 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
         ("analysis_skips_tables_created_by_the_plan", analysis_skips_tables_created_by_the_plan),
         ("analysis_warn_and_fail_modes", analysis_warn_and_fail_modes),
         ("analysis_configuration", analysis_configuration),
+        ("analysis_engine_specific_rules", analysis_engine_specific_rules),
+        ("analyze_command", analyze_command),
+        ("rules_command_needs_no_database", rules_command_needs_no_database),
     ];
     cases
         .iter()
@@ -527,5 +530,101 @@ reason = "replaced by display_name"
         .stderr(predicate::str::contains("unknown analysis rule \"L999\""));
     p.write_config("[[analysis.ignore]]\nrule = \"D003\"\nobject = \"*\"\n");
     p.cmd().arg("plan").assert().code(1).stderr(predicate::str::contains("reason"));
+    Ok(())
+}
+
+fn analysis_engine_specific_rules(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    let changed = BASE_SCHEMA
+        // Postgres can't use a new enum value in the transaction that adds it.
+        .replace("('new', 'paid')", "('new', 'paid', 'shipped')")
+        .replace("DEFAULT 'new'", "DEFAULT 'shipped'")
+        // Lossy and rewriting; widening to text is neither.
+        .replace("amount   numeric(12, 2)", "amount   numeric(12, 0)")
+        .replace("note     varchar(200)", "note     text")
+        // A volatile default rewrites the table; a constant one doesn't.
+        .replace(
+            "created_at timestamptz NOT NULL DEFAULT now()",
+            "created_at timestamptz NOT NULL DEFAULT now(),\n    token uuid DEFAULT gen_random_uuid(),\n    active boolean DEFAULT true",
+        )
+        // A new table without a primary key, with an unindexed foreign key.
+        + "\nCREATE TABLE audit (msg text, user_id bigint REFERENCES users (id));\n";
+    p.schema(&changed);
+
+    let out = p.cmd().args(["plan", "--format", "json"]).output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let mut found: Vec<String> = json["analysis"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{} {}", f["rule"].as_str().unwrap(), f["object"].as_str().unwrap()))
+        .collect();
+    found.sort();
+    let expected = [
+        "C004 public.order_status",
+        "D005 public.orders.amount",
+        "L001 public.orders.amount",
+        "L006 public.users.token",
+        "P001 public.audit.audit_user_id_fkey",
+        "P002 public.audit",
+    ];
+    ensure(found == expected, format!("expected {expected:?}, got {found:?}"))?;
+
+    // C004 is right: applying this plan fails in Postgres.
+    p.cmd()
+        .args(["apply", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unsafe use of new value"));
+    Ok(())
+}
+
+fn analyze_command(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(BASE_SCHEMA);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.cmd().arg("analyze").assert().success().stdout(predicate::str::contains("No changes"));
+
+    p.schema(&risky_change());
+    // Fails by default, even when the config says warn.
+    p.write_config("[analysis]\nmode = \"warn\"\n");
+    let out = p.cmd().arg("analyze").output()?;
+    ensure(out.status.code() == Some(3), format!("{}\n{}", stdout(&out), stderr(&out)))?;
+    let text = stdout(&out);
+    ensure(text.contains("Analysis: 3 issue(s)") && text.contains("D003 drop-column"), text.clone())?;
+    ensure(!text.contains("DROP COLUMN name;"), format!("analyze prints no SQL:\n{text}"))?;
+
+    p.cmd().args(["analyze", "--analysis", "warn"]).assert().success();
+    p.cmd().args(["analyze", "--fail-on", "critical", "--allow-destructive"]).assert().success();
+
+    let out = p.cmd().args(["analyze", "--format", "json"]).output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    ensure(json["analysis"]["failed"] == true && json["changes"] == 3, format!("{json:#}"))?;
+    ensure(json.get("steps").is_none(), "analyze JSON has no steps")
+}
+
+fn rules_command_needs_no_database(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.write_config("[analysis]\nmode = \"fail\"\nfail_on = \"medium\"\n[analysis.rules]\nL002 = \"off\"\nP001 = \"high\"\n");
+    let out = p.cmd().arg("rules").env_remove("TEST_DATABASE_URL").output()?;
+    ensure(out.status.success(), stderr(&out))?;
+    let text = stdout(&out);
+    ensure(text.contains("Analysis mode: fail, fail-on: medium"), text.clone())?;
+    ensure(text.lines().any(|l| l.starts_with("L002") && l.contains(" off ")), text.clone())?;
+    ensure(text.lines().any(|l| l.starts_with("P001") && l.contains("low       high")), text.clone())?;
+
+    let out = p.cmd().args(["rules", "--format", "json"]).env_remove("TEST_DATABASE_URL").output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let rules = json["rules"].as_array().unwrap();
+    ensure(rules.len() >= 25, format!("{} rules", rules.len()))?;
+    let l002 = rules.iter().find(|r| r["id"] == "L002").unwrap();
+    ensure(l002["enabled"] == false && l002["severity"].is_null(), format!("{l002:#}"))?;
+
+    p.write_config("[analysis.rules]\nX1 = \"off\"\n");
+    p.cmd().arg("rules").env_remove("TEST_DATABASE_URL").assert().code(1);
     Ok(())
 }

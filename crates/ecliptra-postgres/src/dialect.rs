@@ -1,5 +1,6 @@
 //! Renders engine-agnostic changes into PostgreSQL DDL.
 
+use ecliptra_core::analyze::{ChangeTraits, IndexShape};
 use ecliptra_core::diff::{Change, EnumPosition};
 use ecliptra_core::model::*;
 use ecliptra_core::{diff, Database, Dialect};
@@ -244,6 +245,18 @@ impl Dialect for PostgresDialect {
             }
         }
         out
+    }
+
+    fn assess(&self, change: &Change) -> ChangeTraits {
+        crate::assess::assess(change)
+    }
+
+    fn index_shape(&self, index: &Index) -> Option<IndexShape> {
+        crate::assess::index_shape(index)
+    }
+
+    fn constraint_columns(&self, constraint: &Constraint) -> Option<Vec<String>> {
+        crate::assess::constraint_columns(constraint)
     }
 }
 
