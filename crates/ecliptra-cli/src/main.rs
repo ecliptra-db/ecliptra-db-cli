@@ -1,5 +1,6 @@
 mod analysis;
 mod config;
+mod migrate_analysis;
 mod migrate_cmd;
 mod output;
 
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 /// Exit code used by `check` (and `plan --exit-code`) when the database differs from the desired schema.
 const EXIT_DRIFT: u8 = 2;
 /// Exit code used when the plan analysis fails (mode `fail`). Takes precedence over [`EXIT_DRIFT`].
-const EXIT_ANALYSIS: u8 = 3;
+pub(crate) const EXIT_ANALYSIS: u8 = 3;
 
 #[derive(Parser)]
 #[command(name = "ecliptra", version, about = "Declarative database schema management", long_about = None)]

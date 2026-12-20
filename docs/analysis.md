@@ -54,6 +54,7 @@ on `plan`, `apply`, `check` and `analyze`.
 |---|---|
 | `plan`, `apply`, `check` | Analyze the plan with the configured mode and print the findings after it. |
 | `analyze` | Print only the findings, without the SQL. Its mode defaults to `fail` whatever `analysis.mode` says, so it fits a CI step: `ecliptra analyze` exits 3 on problems. Takes `--format text\|json`, `--allow-destructive`, `--analysis`, `--fail-on`. |
+| `migrate new`, `migrate apply` | Analyze generated and pending migrations; see [Versioned migrations](#versioned-migrations). |
 | `rules` | List every rule with its category, default and configured severity. Reads only the `[analysis]` section, so it needs no database. Takes `--format text\|json`. |
 
 Exit codes:
@@ -71,6 +72,54 @@ The rules D001 to D004 fire for exactly the changes that need `--allow-destructi
 (`apply.allow_destructive`). That opt-in also covers them in the analysis: they are still
 printed, marked `(allowed)`, but never fail it. You opt in once, not twice. `plan` accepts
 `--allow-destructive` too, so CI can check a plan the same way `apply` will.
+
+## Versioned migrations
+
+`ecliptra migrate new` and `ecliptra migrate apply` analyze too, with the same rules, modes
+and configuration (`--analysis`, `--fail-on`, `--allow-destructive`, `[analysis]`).
+
+**`migrate new`** analyzes the migration it generates. Each finding is written into the file as
+a comment above its statement, and the findings are printed:
+
+```sql
+-- set public.users.name NOT NULL
+-- [high L003] set-not-null-scan public.users.name: SET NOT NULL scans all of public.users under an ACCESS EXCLUSIVE lock, and fails if any name is NULL
+--   hint: ADD CONSTRAINT ... CHECK (name IS NOT NULL) NOT VALID, then VALIDATE CONSTRAINT; SET NOT NULL then skips the scan
+ALTER TABLE public.users ALTER COLUMN name SET NOT NULL;
+```
+
+In mode `fail`, a blocking finding means the file is **not written** (exit code 3).
+
+**`migrate apply`** analyzes every pending versioned migration, hand-written ones included,
+before running anything. A finding names the file, and in mode `fail` nothing is applied.
+Baselines aren't analyzed, because they run only on empty databases.
+
+How it works: there is no SQL parser, so a migration is judged by its *effect*. The migrations
+before it and the migrations up to it are replayed in the dev database, the two schemas are
+diffed like a declarative plan, and that plan is analyzed. This means:
+
+- **Renames are recognized.** `ALTER TABLE ... RENAME TO`, `RENAME [COLUMN]`,
+  `RENAME CONSTRAINT` and `ALTER INDEX ... RENAME TO` are carried over before diffing, so they
+  aren't reported as drop + create. Renames of schemas, types and enum values aren't.
+- **Only schema changes are seen**, not how the SQL makes them. Data statements (`UPDATE`,
+  `DELETE`) aren't checked. `ADD CONSTRAINT ... NOT VALID` is seen (L004 doesn't fire), but a
+  `VALIDATE CONSTRAINT` in the same file does make L004 fire, which is right: one transaction
+  holds the stronger lock through the validation.
+- **Each file is judged on its own.** A foreign key added in one file and indexed in the next
+  gets P001 on the first.
+- **"Existing" means live.** Lock and data rules fire only for tables the target database
+  already has (followed through the renames of earlier pending migrations). On a fresh
+  database, nothing created by the pending migrations is locked or scanned.
+- A file whose effect the declarative diff can't express (for example
+  `ALTER TYPE ... RENAME VALUE`) can't be analyzed: `could not analyze <file>` is printed as a
+  warning, and it doesn't fail the analysis.
+- Migrations run in one transaction, so the `CONCURRENTLY` alternatives in the hints can't go
+  into a migration file. Run them on each database out of band, and make the migration
+  idempotent (`CREATE INDEX IF NOT EXISTS`).
+
+JSON output (`migrate apply --format json`) has `analysis.files[]`, one entry per file with
+`file`, `error`, `failed`, `counts` and `findings`. Each finding has `change`, the
+description of the schema change, instead of `step`.
 
 ## Severities
 

@@ -65,9 +65,8 @@ pub fn print_plan(plan: &Plan, format: PlanFormat, analysis: Option<&Outcome>) {
             }
             // stderr, so that stdout stays an executable script.
             if let Some(a) = analysis.filter(|a| !a.report.is_empty()) {
-                eprintln!("-- {}", analysis_header(a));
-                for f in &a.report.findings {
-                    eprintln!("-- [{} {}] {} {}: {}", f.severity, f.rule, f.name, f.object, f.message);
+                for line in findings_as_comments(a, "Analysis") {
+                    eprintln!("{line}");
                 }
             }
         }
@@ -113,13 +112,13 @@ pub fn print_plan(plan: &Plan, format: PlanFormat, analysis: Option<&Outcome>) {
     }
 }
 
-fn analysis_header(a: &Outcome) -> String {
+fn analysis_header_titled(a: &Outcome, title: &str) -> String {
     let mode = match a.mode {
         AnalysisMode::Fail => format!("mode: fail, fail-on: {}", a.fail_on),
         m => format!("mode: {}", m.as_str()),
     };
     if a.report.is_empty() {
-        return format!("Analysis: no issues found  ({mode})");
+        return format!("{title}: no issues found  ({mode})");
     }
     let counts: Vec<String> = Severity::ALL
         .iter()
@@ -127,25 +126,43 @@ fn analysis_header(a: &Outcome) -> String {
         .filter(|(_, n)| *n > 0)
         .map(|(s, n)| format!("{n} {s}"))
         .collect();
-    format!("Analysis: {} issue(s): {}  ({mode})", a.report.findings.len(), counts.join(", "))
+    format!("{title}: {} issue(s): {}  ({mode})", a.report.findings.len(), counts.join(", "))
 }
 
 fn print_findings(a: &Outcome) {
-    println!("{}", analysis_header(a));
+    print_findings_titled(a, "Analysis", true);
+}
+
+/// Prints a findings block. `show_steps` adds the plan step of each finding.
+pub fn print_findings_titled(a: &Outcome, title: &str, show_steps: bool) {
+    println!("{}", analysis_header_titled(a, title));
     if a.report.is_empty() {
         println!();
         return;
     }
     println!();
     for f in &a.report.findings {
-        print_finding(f);
+        print_finding(f, show_steps);
     }
     println!();
 }
 
-fn print_finding(f: &Finding) {
+/// The findings of one analysis as `--` comment lines (for SQL output and migration files).
+pub fn findings_as_comments(a: &Outcome, title: &str) -> Vec<String> {
+    let mut lines = vec![format!("-- {}", analysis_header_titled(a, title))];
+    lines.extend(a.report.findings.iter().map(finding_comment));
+    lines
+}
+
+/// `-- [high L003] set-not-null-scan public.t.c: message`
+pub fn finding_comment(f: &Finding) -> String {
+    let allowed = if f.allowed { " (allowed)" } else { "" };
+    format!("-- [{} {}] {} {}{allowed}: {}", f.severity, f.rule, f.name, f.object, f.message)
+}
+
+fn print_finding(f: &Finding, show_steps: bool) {
     let label = format!("{:<8}", f.severity.as_str().to_uppercase());
-    let step = f.step.map(|s| format!("  (step {})", s + 1)).unwrap_or_default();
+    let step = f.step.filter(|_| show_steps).map(|s| format!("  (step {})", s + 1)).unwrap_or_default();
     let allowed = if f.allowed { "  (allowed)" } else { "" };
     println!(
         "  {}  {} {}  {}{step}{allowed}",
@@ -162,11 +179,13 @@ fn print_finding(f: &Finding) {
 
 /// Explains why an analysis failed (to stderr).
 pub fn print_analysis_failure(a: &Outcome) {
+    print_analysis_failure_count(a.blocking(), a.fail_on);
+}
+
+pub fn print_analysis_failure_count(blocking: usize, fail_on: Severity) {
     eprintln!(
-        "{} analysis failed: {} issue(s) at or above '{}'; fix them, adjust [analysis] rules or ignores, or re-run with --analysis warn (see docs/analysis.md)",
+        "{} analysis failed: {blocking} issue(s) at or above '{fail_on}'; fix them, adjust [analysis] rules or ignores, or re-run with --analysis warn (see docs/analysis.md)",
         error_label(),
-        a.blocking(),
-        a.fail_on
     );
 }
 

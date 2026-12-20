@@ -34,6 +34,11 @@ pub trait Dialect: Send + Sync {
     fn constraint_columns(&self, _constraint: &Constraint) -> Option<Vec<String>> {
         None
     }
+
+    /// Carries the renames in hand-written migration SQL over to `db`, the schema before
+    /// the migration, so that analyzing the migration sees renames rather than drop + create.
+    /// The default recognizes none.
+    fn apply_renames(&self, _migration_sql: &str, _db: &mut Database) {}
 }
 
 /// A named piece of desired-state SQL (usually one file).

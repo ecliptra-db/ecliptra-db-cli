@@ -258,6 +258,10 @@ impl Dialect for PostgresDialect {
     fn constraint_columns(&self, constraint: &Constraint) -> Option<Vec<String>> {
         crate::assess::constraint_columns(constraint)
     }
+
+    fn apply_renames(&self, migration_sql: &str, db: &mut Database) {
+        crate::renames::apply_renames(migration_sql, db)
+    }
 }
 
 #[cfg(test)]

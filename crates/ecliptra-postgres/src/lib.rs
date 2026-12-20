@@ -11,6 +11,7 @@ mod connect;
 mod dialect;
 mod introspect;
 mod migrations;
+mod renames;
 
 pub use connect::ConnInfo;
 pub use dialect::{ident, PostgresDialect};

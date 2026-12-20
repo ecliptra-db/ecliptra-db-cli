@@ -31,7 +31,7 @@ error.
 ecliptra migrate new add_orders           # generate V0004__add_orders.sql from schema/
 ecliptra migrate new backfill --empty     # empty file for hand-written SQL
 ecliptra migrate status                   # applied / pending / squashed, per file
-ecliptra migrate apply [--dry-run] [-y] [--to 7] [--format text|sql|json]
+ecliptra migrate apply [--dry-run] [-y] [--to 7] [--format text|sql|json] [--analysis warn|fail|off]
 ecliptra migrate squash [--to 7] [--name baseline] [--keep-files] [--force]
 ```
 
@@ -40,6 +40,11 @@ ecliptra migrate squash [--to 7] [--name baseline] [--keep-files] [--force]
 are marked with `-- WARNING destructive`. When there is no difference it writes nothing;
 use `--empty` for a manual migration. Without a `schema/` directory it always writes an empty
 file.
+
+Both `new` and `apply` run the [plan analysis](analysis.md#versioned-migrations): `new`
+writes each finding as a comment above its statement, and `apply` analyzes every pending
+migration before running any. With `--analysis fail`, a finding at or above `--fail-on`
+stops them (exit code 3).
 
 **`apply`** runs pending migrations under the ecliptra advisory lock. Each migration and its
 history row are committed together, so a failing migration leaves nothing behind. The plan
