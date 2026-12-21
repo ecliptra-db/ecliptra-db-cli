@@ -32,4 +32,4 @@ pub use driver::{
 pub use error::{Error, Result};
 pub use migrate::{MigrationDir, MigrationFile, MigrationPlan, MigrationProgress, TxMode};
 pub use model::Database;
-pub use plan::{build_plan, concurrent_index_steps, Plan, Step};
+pub use plan::{build_plan, concurrent_index_steps, use_concurrent_indexes, Plan, Step};

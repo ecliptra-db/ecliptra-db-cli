@@ -73,6 +73,11 @@ with a safer alternative.
 
 `ecliptra rules` lists every rule. The details are in [docs/analysis.md](docs/analysis.md).
 
+Index builds like the one above don't have to block writes: with `--concurrent-indexes` (or
+`apply.concurrent_indexes = true`), `apply` commits the rest first, then builds them with
+`CONCURRENTLY`, cleaning up and verifying each one
+([details](docs/how-it-works.md#building-indexes-concurrently)).
+
 ## Versioned migrations
 
 If you'd rather ship reviewed, numbered SQL files than apply `schema/` directly:
@@ -126,7 +131,7 @@ Global flags: `-c/--config`, `--url`, `--dev-url`, `--schema`, `--src`, `-v`.
 - [How it works](docs/how-it-works.md): planning, safety guarantees, what's managed
 - [Development](docs/development.md): layout, tests, adding an engine, releasing
 - Design notes: [diff analysis](docs/design/diff-analysis.md),
-  [concurrent indexes](docs/design/concurrent-indexes.md) (proposed)
+  [concurrent indexes](docs/design/concurrent-indexes.md)
 
 ## License
 

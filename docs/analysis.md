@@ -294,8 +294,13 @@ plus `CONCURRENTLY`:
 CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders USING btree (created_at);
 ```
 
-`CONCURRENTLY` can't run inside a transaction, so the declarative `apply` doesn't do it
-itself. If the build fails it leaves an invalid index behind, which L009 reports.
+`CONCURRENTLY` can't run inside a transaction. If the build fails it leaves an invalid
+index behind, which L009 reports.
+
+Or let the declarative `apply` do it: with `--concurrent-indexes` or
+`apply.concurrent_indexes = true` it builds these indexes concurrently after the transaction
+commits, and L002 doesn't fire for them (see
+[how-it-works.md](how-it-works.md#building-indexes-concurrently)).
 
 In the versioned workflow, put the statement in its own migration that starts with
 `-- ecliptra:txmode none`, or let `migrate new --concurrent-indexes` write that migration (see
@@ -425,7 +430,8 @@ L008 and P005 don't fire for it.
 The plan rebuilds it with a plain `DROP INDEX` and `CREATE INDEX` (L002 also fires), which
 blocks the table. Safer: if a build is still running, let it finish. Otherwise run
 `DROP INDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` by hand (fix the duplicates first
-if a unique build failed). The plan then has nothing to do.
+if a unique build failed). The plan then has nothing to do. With `--concurrent-indexes`,
+`apply` does both concurrently itself.
 
 ### C001 not-null-without-default
 

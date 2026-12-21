@@ -264,7 +264,18 @@ impl Dialect for PostgresDialect {
     }
 
     fn render_concurrent(&self, change: &Change) -> Option<Vec<String>> {
-        let Change::CreateIndex { index, .. } = change else { return None };
+        let index = match change {
+            Change::CreateIndex { index, .. } => index,
+            // IF EXISTS: an earlier step may have dropped it already (with its column).
+            Change::DropIndex { table, index } => {
+                return Some(vec![format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+                    ident(&table.schema),
+                    ident(&index.name)
+                )])
+            }
+            _ => return None,
+        };
         // pg_get_indexdef: `CREATE [UNIQUE] INDEX name ON schema.table USING …`.
         let def = &index.definition;
         let at = ["CREATE INDEX ", "CREATE UNIQUE INDEX "].iter().find(|p| def.starts_with(**p))?.len();
@@ -296,6 +307,14 @@ mod tests {
             Some(vec!["CREATE INDEX CONCURRENTLY i ON public.users USING btree (name)".to_string()])
         );
         assert_eq!(PostgresDialect.render_concurrent(&create("garbage")), None);
+        let drop = Change::DropIndex {
+            table: QualifiedName::new("public", "users"),
+            index: ecliptra_core::model::Index::new("Odd Idx", ""),
+        };
+        assert_eq!(
+            PostgresDialect.render_concurrent(&drop),
+            Some(vec![r#"DROP INDEX CONCURRENTLY IF EXISTS public."Odd Idx""#.to_string()])
+        );
         // What it renders passes the txmode none allow-list.
         let sql = &PostgresDialect
             .render_concurrent(&create("CREATE INDEX i ON public.users USING btree (name)"))

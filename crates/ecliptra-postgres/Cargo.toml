@@ -11,7 +11,7 @@ repository.workspace = true
 ecliptra-core.workspace = true
 async-trait.workspace = true
 rustls.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 rustls-native-certs.workspace = true

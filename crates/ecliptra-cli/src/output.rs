@@ -91,6 +91,15 @@ pub fn print_plan(plan: &Plan, format: PlanFormat, analysis: Option<&Outcome>) {
                 }
             );
             for (i, step) in plan.steps.iter().enumerate() {
+                if step.concurrent && (i == 0 || !plan.steps[i - 1].concurrent) {
+                    println!(
+                        "\n  {}",
+                        out(
+                            "1",
+                            "after the transaction commits, without a transaction (does not block writes):"
+                        )
+                    );
+                }
                 let (sym, code) = match step.change.action() {
                     Action::Create => ("+", "32"),
                     Action::Alter => ("~", "33"),

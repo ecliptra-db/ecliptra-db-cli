@@ -1,6 +1,6 @@
 # Design: concurrent index builds (`-- ecliptra:txmode none`)
 
-Status: phases 0 to 2 implemented, phase 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phases 0 to 3 implemented · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -110,6 +110,8 @@ Both checks run in `plan_migrations` validation, so `migrate status`, `migrate a
   (`pg_advisory_xact_lock` inside a transaction) holds a snapshot. The concurrent build waits
   for it, and it waits for the build. Postgres sees the cycle as a deadlock and the waiting
   side's `lock_timeout` ends it. Documented, and covered by an integration test.
+  *As implemented (phase 3), Postgres cancels the build rather than the waiter. Every ecliptra
+  process now polls for the lock instead of blocking, see §13.*
 
 ### 4.2 Progress tracking without misleading older binaries
 
@@ -259,7 +261,7 @@ L005, and `NOT VALID` + `VALIDATE` for L004. They follow the same two-phase stru
 | 0 ✓ | Introspect `indisvalid`, `Index.valid`, L009, invalid index counts as drift. | Implemented. |
 | 1 ✓ | `sqlscan` splitter, directive parsing, allow-list and reverse check, `SqlSource.tx_mode`, non-transactional execution with progress, resume, cleanup and verification, `migrate status` and `migrate resolve`, L002/L008 changes. | Implemented; see §11 for where it differs from this plan. |
 | 2 ✓ | `migrate new --concurrent-indexes`, `--empty --txmode none`, docs. | Implemented; see §12. |
-| 3 | Declarative `apply.concurrent_indexes`. | §7. |
+| 3 ✓ | Declarative `apply.concurrent_indexes`. | Implemented; see §13. |
 
 Documentation to update: `migrations.md` (remove the "not supported yet" limitation; add a
 "Non-transactional migrations" section), `how-it-works.md` (the "All or nothing" row becomes
@@ -363,3 +365,36 @@ Implemented as planned in §6, with these additions:
   committed and filled in later. A file holding only `SET` statements is still an error.
 - `--txmode` needs `--empty`, and `--concurrent-indexes` conflicts with it.
 
+## 13. Phase 3 as implemented
+
+Implemented as planned in §7, with these differences:
+
+- **The flag is also on the command line.** `plan`, `apply`, `check` and `analyze` take
+  `--concurrent-indexes`, which overrides `apply.concurrent_indexes = false`.
+  `apply.concurrent_lock_timeout` (default: no limit) bounds the lock waits of the concurrent
+  phase. Without either, plans and fingerprints are exactly as before.
+- **Which steps move** is `concurrent_index_steps` from phase 2, plus invalid indexes: their
+  drop is rendered `DROP INDEX CONCURRENTLY IF EXISTS` and moves with the rebuild. If the
+  rebuild can't move, the drop doesn't either. `use_concurrent_indexes` marks the steps
+  (`Step.concurrent`) and moves them to the end of the plan. The fingerprint adds a marker only
+  when such steps exist.
+- **Two history rows.** `schema_history` gains a `phase` column (`transaction` or
+  `concurrent`; added with `ADD COLUMN IF NOT EXISTS`, older rows read `transaction`). The
+  transactional part commits with its own row. The concurrent part writes its row once every
+  index is built and verified. A run that fails in between leaves the first row only, and the
+  error says the transactional part is committed.
+- **Each build follows §4.3:** an existing valid index with the planned definition is skipped,
+  an invalid one is dropped concurrently first, an index with another definition is an
+  error. A failed build drops the invalid index it left, and a finished build is checked to
+  be valid with the planned definition.
+- **Polling locks.** The deadlock in §4.1 is real, but Postgres picks the concurrent build as
+  the victim, not the waiter, so the build fails and leaves an invalid index. This affected
+  phase 1 migrations as well. Every ecliptra lock (declarative apply, `migrate apply`,
+  `migrate resolve`) is now taken with `pg_try_advisory_(xact_)lock` in a loop, sleeping on
+  the client side between attempts. Between statements a `READ COMMITTED` transaction holds
+  no snapshot, so the build doesn't wait for it. The wait is still bounded by `lock_timeout`.
+  An integration test queues a migration behind a concurrent build and fails with blocking
+  locks.
+- **Not done:** `REINDEX CONCURRENTLY` for invalid indexes (a drop and rebuild does the same
+  for btree), partitioned tables (concurrent builds aren't supported on them, and ecliptra
+  doesn't manage them), and the two-step patterns for L004 and L005.
