@@ -70,6 +70,10 @@ enum Command {
         /// Exit with code 2 when there are changes
         #[arg(long)]
         exit_code: bool,
+        /// Build indexes on existing tables with CONCURRENTLY, after the transaction
+        /// commits [default: apply.concurrent_indexes]
+        #[arg(long)]
+        concurrent_indexes: bool,
         /// Analyze as `apply --allow-destructive` would: drops don't fail the analysis
         #[arg(long)]
         allow_destructive: bool,
@@ -87,6 +91,10 @@ enum Command {
         /// Allow dropping schemas, tables, columns and types
         #[arg(long)]
         allow_destructive: bool,
+        /// Build indexes on existing tables with CONCURRENTLY, after the transaction
+        /// commits [default: apply.concurrent_indexes]
+        #[arg(long)]
+        concurrent_indexes: bool,
         #[arg(long, value_enum, default_value_t = PlanFormat::Text)]
         format: PlanFormat,
         #[command(flatten)]
@@ -94,6 +102,10 @@ enum Command {
     },
     /// Exit 0 when the database matches the desired schema, 2 otherwise (3 if the analysis fails)
     Check {
+        /// Build indexes on existing tables with CONCURRENTLY, after the transaction
+        /// commits [default: apply.concurrent_indexes]
+        #[arg(long)]
+        concurrent_indexes: bool,
         #[command(flatten)]
         analysis: analysis::AnalysisArgs,
     },
@@ -101,6 +113,10 @@ enum Command {
     Analyze {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// Build indexes on existing tables with CONCURRENTLY, after the transaction
+        /// commits [default: apply.concurrent_indexes]
+        #[arg(long)]
+        concurrent_indexes: bool,
         /// Analyze as `apply --allow-destructive` would: drops don't fail the analysis
         #[arg(long)]
         allow_destructive: bool,
@@ -180,8 +196,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Command::Init { .. } | Command::Rules { .. } => unreachable!(),
-        Command::Analyze { format, allow_destructive, analysis } => {
-            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+        Command::Analyze { format, allow_destructive, concurrent_indexes, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg, concurrent_indexes).await?;
             let outcome = analysis::run(
                 &cfg,
                 &analysis,
@@ -205,8 +221,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Plan { format, exit_code, allow_destructive, analysis } => {
-            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+        Command::Plan { format, exit_code, concurrent_indexes, allow_destructive, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg, concurrent_indexes).await?;
             let outcome = computed.analyze(
                 driver.dialect(),
                 &cfg,
@@ -224,8 +240,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             })
         }
-        Command::Check { analysis } => {
-            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+        Command::Check { concurrent_indexes, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg, concurrent_indexes).await?;
             if computed.plan.is_empty() {
                 println!("in sync: the database matches the desired schema");
                 return Ok(ExitCode::SUCCESS);
@@ -238,8 +254,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::from(EXIT_DRIFT))
         }
-        Command::Apply { dry_run, yes, allow_destructive, format, analysis } => {
-            let computed = compute_plan(driver.as_ref(), &cfg).await?;
+        Command::Apply { dry_run, yes, allow_destructive, concurrent_indexes, format, analysis } => {
+            let computed = compute_plan(driver.as_ref(), &cfg, concurrent_indexes).await?;
             let allow_destructive = allow_destructive || cfg.allow_destructive;
             let outcome = computed.analyze(driver.dialect(), &cfg, &analysis, allow_destructive);
             let plan = &computed.plan;
@@ -260,6 +276,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 allow_destructive,
                 lock_timeout: cfg.lock_timeout,
                 applied_by: format!("ecliptra-cli/{}", env!("CARGO_PKG_VERSION")),
+                concurrent_indexes: computed.concurrent,
+                concurrent_lock_timeout: cfg.apply_concurrent_lock_timeout,
             };
             let report =
                 driver.apply(&computed.desired, &cfg.schemas, Some(&plan.fingerprint()), &opts).await?;
@@ -289,6 +307,8 @@ struct Computed {
     current: ecliptra_core::Database,
     desired: ecliptra_core::Database,
     plan: ecliptra_core::Plan,
+    /// The plan builds indexes concurrently (`--concurrent-indexes`).
+    concurrent: bool,
 }
 
 impl Computed {
@@ -298,7 +318,16 @@ impl Computed {
             current: &self.current,
             desired: &self.desired,
             plan: &self.plan,
-            concurrent_indexes: Default::default(),
+            concurrent_indexes: self
+                .plan
+                .concurrent_steps()
+                .filter_map(|s| match &s.change {
+                    ecliptra_core::Change::CreateIndex { table, index } => Some(
+                        ecliptra_core::model::QualifiedName::new(table.schema.clone(), index.name.clone()),
+                    ),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 
@@ -314,13 +343,18 @@ impl Computed {
     }
 }
 
-async fn compute_plan(driver: &dyn Driver, cfg: &Config) -> Result<Computed> {
+/// `concurrent_indexes` is the command-line flag; `apply.concurrent_indexes` turns it on too.
+async fn compute_plan(driver: &dyn Driver, cfg: &Config, concurrent_indexes: bool) -> Result<Computed> {
     let desired = driver.load_desired(&read_sources(cfg)?, &cfg.schemas).await?;
     for obj in &desired.unmanaged {
         eprintln!("{} {obj} is not managed by ecliptra yet and will be ignored", output::warn_label());
     }
-    let (current, plan) = driver.plan_with_current(&desired, &cfg.schemas).await?;
-    Ok(Computed { current, desired, plan })
+    let (current, mut plan) = driver.plan_with_current(&desired, &cfg.schemas).await?;
+    let concurrent = concurrent_indexes || cfg.apply_concurrent_indexes;
+    if concurrent {
+        plan = ecliptra_core::use_concurrent_indexes(plan, &current, driver.dialect());
+    }
+    Ok(Computed { current, desired, plan, concurrent })
 }
 
 /// Reads the desired-schema SQL files.
@@ -366,6 +400,10 @@ paths = ["schema"]
 [apply]
 allow_destructive = false
 lock_timeout = "10s"
+# Build indexes on existing tables with CREATE INDEX CONCURRENTLY after the transaction
+# commits, so they don't block writes (like --concurrent-indexes).
+# concurrent_indexes = true
+# concurrent_lock_timeout = "1h"   # unset or "0": wait as long as it takes
 
 # Checks every plan for destructive, locking and unoptimized changes. See docs/analysis.md.
 [analysis]

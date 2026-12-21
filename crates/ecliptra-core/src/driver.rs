@@ -121,6 +121,12 @@ pub struct ApplyOptions {
     pub lock_timeout: Duration,
     /// Free-form identifier stored in the history table (e.g. "cli", "operator/shard-7").
     pub applied_by: String,
+    /// Build indexes on existing tables concurrently, after the transaction has committed
+    /// (see [`crate::plan::use_concurrent_indexes`]). The reviewed plan must have been
+    /// prepared the same way, or its fingerprint won't match.
+    pub concurrent_indexes: bool,
+    /// How long a concurrent step may wait for locks; `None` waits as long as it takes.
+    pub concurrent_lock_timeout: Option<Duration>,
 }
 
 impl Default for ApplyOptions {
@@ -129,6 +135,8 @@ impl Default for ApplyOptions {
             allow_destructive: false,
             lock_timeout: Duration::from_secs(10),
             applied_by: "ecliptra".into(),
+            concurrent_indexes: false,
+            concurrent_lock_timeout: None,
         }
     }
 }
@@ -212,6 +220,10 @@ pub trait Driver: Send + Sync {
     async fn load_desired(&self, sources: &[SqlSource], schemas: &[String]) -> Result<Database>;
 
     /// Applies the changes needed to reach `desired`.
+    ///
+    /// With [`ApplyOptions::concurrent_indexes`], the transactional steps commit first and the
+    /// concurrent steps run afterwards, still under the lock. If a concurrent step fails, the
+    /// transactional part stays applied; a new plan then contains only what is left.
     ///
     /// The driver must serialize concurrent appliers, re-compute the plan under that
     /// lock and refuse to proceed unless its fingerprint equals `expected_fingerprint`

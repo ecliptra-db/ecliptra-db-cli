@@ -109,6 +109,8 @@ pub struct ApplySection {
     pub allow_destructive: Option<bool>,
     pub lock_timeout: Option<String>,
     pub history_schema: Option<String>,
+    pub concurrent_indexes: Option<bool>,
+    pub concurrent_lock_timeout: Option<String>,
 }
 
 /// Values given on the command line / via environment variables. They win over the file.
@@ -130,6 +132,10 @@ pub struct Config {
     pub paths: Vec<PathBuf>,
     pub allow_destructive: bool,
     pub lock_timeout: Duration,
+    /// `apply` builds indexes on existing tables concurrently, after its transaction.
+    pub apply_concurrent_indexes: bool,
+    /// Lock wait limit for those builds; `None` waits as long as it takes.
+    pub apply_concurrent_lock_timeout: Option<Duration>,
     pub history_schema: String,
     pub migrations_dir: PathBuf,
     pub version_format: VersionFormat,
@@ -215,15 +221,19 @@ impl Config {
             allow_destructive: file.apply.allow_destructive.unwrap_or(false),
             lock_timeout: parse_duration(file.apply.lock_timeout.as_deref().unwrap_or("10s"))
                 .context("apply.lock_timeout")?,
+            apply_concurrent_indexes: file.apply.concurrent_indexes.unwrap_or(false),
+            apply_concurrent_lock_timeout: optional_timeout(
+                file.apply.concurrent_lock_timeout.as_deref(),
+                "apply.concurrent_lock_timeout",
+            )?,
             history_schema,
             migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
             version_format: file.migrations.version_format.unwrap_or_default(),
             concurrent_indexes: file.migrations.concurrent_indexes.unwrap_or(false),
-            concurrent_lock_timeout: match file.migrations.concurrent_lock_timeout.as_deref() {
-                None => None,
-                Some(s) => Some(parse_duration(s).context("migrations.concurrent_lock_timeout")?)
-                    .filter(|d| !d.is_zero()),
-            },
+            concurrent_lock_timeout: optional_timeout(
+                file.migrations.concurrent_lock_timeout.as_deref(),
+                "migrations.concurrent_lock_timeout",
+            )?,
             analysis_mode,
             fail_on,
             analysis,
@@ -308,6 +318,14 @@ pub fn interpolate(s: &str) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// An optional lock wait limit: unset or zero means no limit.
+fn optional_timeout(value: Option<&str>, key: &str) -> Result<Option<Duration>> {
+    match value {
+        None => Ok(None),
+        Some(s) => Ok(Some(parse_duration(s).with_context(|| key.to_string())?).filter(|d| !d.is_zero())),
+    }
 }
 
 /// Parses `250ms`, `10s`, `2m`, `1h`.
@@ -398,6 +416,8 @@ mod tests {
             paths = ["sql"]
             [apply]
             lock_timeout = "3s"
+            concurrent_indexes = true
+            concurrent_lock_timeout = "0"
             [migrations]
             dir = "db/migrations"
             version_format = "timestamp"
@@ -417,6 +437,8 @@ mod tests {
         assert_eq!(cfg.schemas, vec!["app"]);
         assert_eq!(cfg.paths, vec![PathBuf::from("conf/sql")]);
         assert_eq!(cfg.lock_timeout, Duration::from_secs(3));
+        assert!(cfg.apply_concurrent_indexes);
+        assert_eq!(cfg.apply_concurrent_lock_timeout, None);
         assert_eq!(cfg.migrations_dir, PathBuf::from("conf/db/migrations"));
         assert_eq!(cfg.version_format, VersionFormat::Timestamp);
         assert_eq!(cfg.concurrent_lock_timeout, Some(Duration::from_secs(3600)));

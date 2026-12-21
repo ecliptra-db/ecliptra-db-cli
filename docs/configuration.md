@@ -18,6 +18,9 @@ paths = ["schema"]               # files, directories (recursive, *.sql) or glob
 allow_destructive = false        # allow DROP of schemas, tables, columns, types
 lock_timeout = "10s"             # ms | s | m | h; applies to table locks and the ecliptra lock
 history_schema = "ecliptra"      # where the history tables live; must not be managed
+# concurrent_indexes = false     # build indexes on existing tables with CONCURRENTLY after the
+                                 # transaction commits (--concurrent-indexes), see how-it-works.md
+# concurrent_lock_timeout = "1h" # lock wait limit for those builds; unset or "0": no limit
 
 [analysis]                       # plan analysis, see analysis.md
 mode = "warn"                    # off | warn | fail
@@ -52,6 +55,8 @@ version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYM
 | `--allow-destructive` (apply, plan, analyze, migrate new/apply) | – | `apply.allow_destructive` |
 | `--analysis` (plan, apply, check, analyze, migrate new/apply) | `ECLIPTRA_ANALYSIS` | `analysis.mode` |
 | `--fail-on` (plan, apply, check, analyze, migrate new/apply) | `ECLIPTRA_FAIL_ON` | `analysis.fail_on` |
+| `--concurrent-indexes` (plan, apply, check, analyze) | – | `apply.concurrent_indexes` |
+| `--concurrent-indexes` (migrate new) | – | `migrations.concurrent_indexes` |
 | `-v` / `-vv` | `ECLIPTRA_LOG` (e.g. `debug`) | – |
 
 String values may reference the environment: `${VAR}` fails if `VAR` is unset,

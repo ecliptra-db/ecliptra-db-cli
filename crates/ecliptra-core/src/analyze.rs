@@ -1398,6 +1398,7 @@ mod tests {
                     destructive: change.is_destructive(),
                     statements: vec![],
                     change,
+                    concurrent: false,
                 })
                 .collect(),
         }

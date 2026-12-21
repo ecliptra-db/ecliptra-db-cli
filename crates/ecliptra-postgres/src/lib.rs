@@ -6,6 +6,7 @@
 //! * **apply** – a single transaction guarded by a transaction-level advisory lock; the plan
 //!   is re-computed under the lock and must match the reviewed fingerprint.
 
+mod apply;
 mod assess;
 mod connect;
 mod dialect;
@@ -28,6 +29,52 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Advisory lock key shared by every ecliptra process ("ecliptra" in ASCII).
 pub const ADVISORY_LOCK_KEY: i64 = 0x6563_6c69_7074_7261;
+
+/// How long the ecliptra lock is held.
+#[derive(Clone, Copy)]
+pub(crate) enum LockScope {
+    Session,
+    Transaction,
+}
+
+/// Takes the ecliptra advisory lock, waiting up to `timeout` (zero: no limit).
+///
+/// It polls with `pg_try_advisory_lock` and sleeps on the client side instead of blocking in
+/// `pg_advisory_lock`: a statement blocked on the lock holds a snapshot, and a
+/// `CREATE INDEX CONCURRENTLY` run by the lock holder waits for every older snapshot. The
+/// two would deadlock, and Postgres would cancel the index build.
+pub(crate) async fn acquire_lock(
+    client: &impl tokio_postgres::GenericClient,
+    scope: LockScope,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let function = match scope {
+        LockScope::Session => "pg_try_advisory_lock",
+        LockScope::Transaction => "pg_try_advisory_xact_lock",
+    };
+    let started = Instant::now();
+    let mut delay = std::time::Duration::from_millis(20);
+    loop {
+        let acquired: bool = client
+            .query_one(&format!("SELECT {function}($1)"), &[&ADVISORY_LOCK_KEY])
+            .await
+            .map_err(|e| Error::Driver(format!("waiting for the ecliptra lock: {}", format_db_error(&e))))?
+            .get(0);
+        if acquired {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if !timeout.is_zero() && waited >= timeout {
+            return Err(Error::Driver(format!(
+                "waiting for the ecliptra lock: another ecliptra run held it for more than {} ms (lock_timeout)",
+                timeout.as_millis()
+            )));
+        }
+        let remaining = if timeout.is_zero() { delay } else { timeout - waited };
+        tokio::time::sleep(delay.min(remaining)).await;
+        delay = (delay * 2).min(std::time::Duration::from_millis(500));
+    }
+}
 
 /// Schema holding the `schema_history` table. Must not be one of the managed schemas.
 pub const DEFAULT_HISTORY_SCHEMA: &str = "ecliptra";
@@ -145,6 +192,9 @@ impl Driver for PostgresDriver {
         expected_fingerprint: Option<&str>,
         opts: &ApplyOptions,
     ) -> Result<ApplyReport> {
+        if opts.concurrent_indexes {
+            return self.apply_with_concurrent_steps(desired, schemas, expected_fingerprint, opts).await;
+        }
         let started = Instant::now();
         let mut client = self.target.connect().await?;
         let tx = client.transaction().await.map_err(driver_err)?;
@@ -152,9 +202,7 @@ impl Driver for PostgresDriver {
         tx.batch_execute(&format!("SET LOCAL lock_timeout = '{}ms'", opts.lock_timeout.as_millis()))
             .await
             .map_err(driver_err)?;
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&ADVISORY_LOCK_KEY])
-            .await
-            .map_err(|e| Error::Driver(format!("waiting for the ecliptra lock: {}", format_db_error(&e))))?;
+        acquire_lock(&tx, LockScope::Transaction, opts.lock_timeout).await?;
 
         let current = introspect::introspect(&tx, schemas).await?;
         let plan = build_plan(&PostgresDialect, &current, desired)?;
@@ -176,38 +224,7 @@ impl Driver for PostgresDriver {
 
         let duration_ms = started.elapsed().as_millis();
         if !plan.is_empty() {
-            let hs = ident(&self.history_schema);
-            tx.batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {hs};
-                 CREATE TABLE IF NOT EXISTS {hs}.schema_history (
-                     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                     applied_at   timestamptz NOT NULL DEFAULT now(),
-                     applied_by   text NOT NULL,
-                     db_user      text NOT NULL DEFAULT current_user,
-                     tool_version text NOT NULL,
-                     fingerprint  text NOT NULL,
-                     statements   text[] NOT NULL,
-                     duration_ms  bigint NOT NULL
-                 )"
-            ))
-            .await
-            .map_err(driver_err)?;
-            let stmts: Vec<String> = statements.iter().map(|s| s.to_string()).collect();
-            tx.execute(
-                &format!(
-                    "INSERT INTO {hs}.schema_history (applied_by, tool_version, fingerprint, statements, duration_ms)
-                     VALUES ($1, $2, $3, $4, $5)"
-                ),
-                &[
-                    &opts.applied_by,
-                    &env!("CARGO_PKG_VERSION"),
-                    &fingerprint,
-                    &stmts,
-                    &(duration_ms as i64),
-                ],
-            )
-            .await
-            .map_err(driver_err)?;
+            self.record_apply(&tx, &fingerprint, &statements, duration_ms, opts, "transaction").await?;
         }
         tx.commit().await.map_err(driver_err)?;
 

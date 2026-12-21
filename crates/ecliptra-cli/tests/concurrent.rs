@@ -7,7 +7,7 @@ use libtest_mimic::{Arguments, Failed, Trial};
 use predicates::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use support::{stderr, Project, Server};
+use support::{stderr, stdout, Project, Server};
 
 const USERS: &str = "CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL, name text);\n";
 
@@ -53,6 +53,10 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
             new_with_only_index_builds_writes_one_concurrent_file,
         ),
         ("new_empty_txmode_none", new_empty_txmode_none),
+        ("apply_builds_indexes_after_the_transaction", apply_builds_indexes_after_the_transaction),
+        ("apply_failure_in_the_concurrent_phase_converges", apply_failure_in_the_concurrent_phase_converges),
+        ("apply_rebuilds_invalid_indexes_concurrently", apply_rebuilds_invalid_indexes_concurrently),
+        ("waiting_for_the_lock_does_not_cancel_the_build", waiting_for_the_lock_does_not_cancel_the_build),
     ];
     cases
         .iter()
@@ -457,5 +461,171 @@ fn new_empty_txmode_none(server: &Server) -> Result<(), Failed> {
     p.cmd().args(["migrate", "status"]).assert().success().stdout(predicate::str::contains("pending"));
     p.cmd().args(["migrate", "new", "x", "--txmode", "none"]).assert().failure();
     p.cmd().args(["migrate", "new", "x", "--empty", "--concurrent-indexes"]).assert().failure();
+    Ok(())
+}
+
+fn phases(p: &Project) -> Vec<String> {
+    p.query_strings("SELECT phase FROM ecliptra.schema_history ORDER BY id")
+}
+
+fn declarative_base(p: &Project, rows: &str) -> Result<(), Failed> {
+    p.schema(USERS);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.exec(&format!("INSERT INTO users VALUES {rows}"));
+    Ok(())
+}
+
+fn apply_builds_indexes_after_the_transaction(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    declarative_base(&p, "(1, 'a@x', 'a'), (2, 'b@x', 'b')")?;
+    p.schema(&format!(
+        "{}\nCREATE INDEX users_name_idx ON users (name);\n",
+        USERS.replace("name text", "name text, age int")
+    ));
+
+    p.cmd()
+        .args(["plan", "--concurrent-indexes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("add column public.users.age"))
+        .stdout(predicate::str::contains("after the transaction commits, without a transaction"))
+        .stdout(predicate::str::contains("CREATE INDEX CONCURRENTLY users_name_idx ON public.users"))
+        .stdout(predicate::str::contains("L002").not());
+    p.cmd().args(["plan", "--concurrent-indexes", "--format", "sql"]).assert().success().stdout(
+        predicate::str::contains(
+            "-- after the transaction has committed, outside a transaction:\nCREATE INDEX CONCURRENTLY",
+        ),
+    );
+    // Without the option, the same change is a plain, blocking build.
+    p.cmd().arg("plan").assert().success().stdout(predicate::str::contains("[high L002]"));
+
+    let out = p.cmd().args(["apply", "--yes", "--concurrent-indexes"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(phases(&p) == ["transaction", "transaction", "concurrent"], format!("{:?}", phases(&p)))?;
+    ensure(indexes(&p) == ["users_name_idx valid"], format!("{:?}", indexes(&p)))?;
+    p.cmd().arg("check").assert().success();
+    p.cmd().args(["check", "--concurrent-indexes"]).assert().success();
+    Ok(())
+}
+
+fn apply_failure_in_the_concurrent_phase_converges(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    declarative_base(&p, "(1, 'dup@x', 'a'), (2, 'dup@x', 'b')")?;
+    p.schema(&format!(
+        "{}\nCREATE UNIQUE INDEX users_email_key ON users (email);\n",
+        USERS.replace("name text", "name text, age int")
+    ));
+    let out = p.cmd().args(["apply", "--yes", "--concurrent-indexes"]).output().unwrap();
+    let err = stderr(&out);
+    ensure(!out.status.success(), "the unique build should fail on duplicates")?;
+    ensure(err.contains("users_email_key the failed build left behind was dropped"), err.clone())?;
+    ensure(err.contains("transactional part of the plan is committed"), err.clone())?;
+    // The transactional part stays, the history says so, and no invalid index is left.
+    ensure(
+        p.query_strings("SELECT count(*)::text FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'age'") == ["1"],
+        "the column should have been added",
+    )?;
+    ensure(phases(&p) == ["transaction", "transaction"], format!("{:?}", phases(&p)))?;
+    ensure(indexes(&p).is_empty(), format!("{:?}", indexes(&p)))?;
+
+    p.exec("DELETE FROM users WHERE id = 2");
+    p.cmd()
+        .args(["plan", "--concurrent-indexes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 change(s)"))
+        .stdout(predicate::str::contains("CREATE UNIQUE INDEX CONCURRENTLY users_email_key"));
+    let out = p.cmd().args(["apply", "--yes", "--concurrent-indexes"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(phases(&p) == ["transaction", "transaction", "concurrent"], format!("{:?}", phases(&p)))?;
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+fn apply_rebuilds_invalid_indexes_concurrently(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.write_config("\n[apply]\nconcurrent_indexes = true\n");
+    let desired = format!("{USERS}CREATE UNIQUE INDEX users_email_key ON users (email);\n");
+    p.schema(&desired);
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    p.exec("DROP INDEX users_email_key; INSERT INTO users VALUES (1, 'dup@x', 'a'), (2, 'dup@x', 'b')");
+    ensure(
+        p.try_exec("CREATE UNIQUE INDEX CONCURRENTLY users_email_key ON public.users (email)").is_err(),
+        "the hand-run build should fail",
+    )?;
+    ensure(indexes(&p) == ["users_email_key invalid"], format!("{:?}", indexes(&p)))?;
+    p.exec("DELETE FROM users WHERE id = 2");
+
+    let out = p.cmd().arg("plan").output().unwrap();
+    let plan = stdout(&out);
+    let header = plan.find("after the transaction commits").ok_or(plan.clone())?;
+    let drop = plan.find("DROP INDEX CONCURRENTLY IF EXISTS public.users_email_key").ok_or(plan.clone())?;
+    let create = plan.find("CREATE UNIQUE INDEX CONCURRENTLY users_email_key").ok_or(plan.clone())?;
+    ensure(header < drop && drop < create, plan.clone())?;
+    ensure(plan.contains("L009 invalid-index") && !plan.contains("L002"), plan.clone())?;
+
+    let out = p.cmd().args(["apply", "--yes"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(indexes(&p) == ["users_email_key valid"], format!("{:?}", indexes(&p)))?;
+    p.cmd().arg("check").assert().success();
+    Ok(())
+}
+
+/// Holds the ecliptra advisory lock on a separate connection until the returned sender is
+/// used or dropped.
+fn hold_ecliptra_lock(p: &Project) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+    let url = p.url.clone();
+    let holder = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client.batch_execute("SELECT pg_advisory_lock(7305802220639122017)").await.unwrap();
+            locked.send(()).unwrap();
+            let _ = released.recv();
+            client.batch_execute("SELECT pg_advisory_unlock(7305802220639122017)").await.unwrap();
+        })
+    });
+    is_locked.recv().unwrap();
+    (release, holder)
+}
+
+/// Another ecliptra run queued for the lock while an index is built concurrently must not
+/// hold a snapshot: the build waits for every older snapshot, Postgres sees a deadlock and
+/// cancels the build.
+fn waiting_for_the_lock_does_not_cancel_the_build(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.write_config("[apply]\nlock_timeout = \"60s\"\nconcurrent_lock_timeout = \"60s\"\n");
+    declarative_base(&p, "(1, 'a@x', 'a'), (2, 'b@x', 'b')")?;
+    p.schema(&format!("{USERS}CREATE INDEX users_name_idx ON users (name);\n"));
+    // A migration-managed schema in the same database: it doesn't conflict with the
+    // declarative run whichever of the two gets the lock first.
+    let other = Project::new(server);
+    other.write_config_with_schemas(&["other"], "[apply]\nlock_timeout = \"60s\"\n");
+    other.migration("V0001__other.sql", "CREATE SCHEMA other;\nCREATE TABLE other.t (id int);\n");
+
+    let spawn = |mut c: std::process::Command| {
+        c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let (release, holder) = hold_ecliptra_lock(&p);
+    let mut build = p.std_cmd();
+    build.args(["apply", "--yes", "--concurrent-indexes"]);
+    let build = spawn(build);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut migrate = other.std_cmd();
+    migrate.env("TEST_DATABASE_URL", &p.url).args(["migrate", "apply", "--yes"]);
+    let migrate = spawn(migrate);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    release.send(()).unwrap();
+    let build = build.wait_with_output().unwrap();
+    let migrate = migrate.wait_with_output().unwrap();
+    holder.join().map_err(|_| "lock holder panicked")?;
+    ensure(build.status.success(), format!("apply: {}", stderr(&build)))?;
+    ensure(migrate.status.success(), format!("migrate apply: {}", stderr(&migrate)))?;
+    ensure(indexes(&p) == ["users_name_idx valid"], format!("{:?}", indexes(&p)))?;
+    ensure(p.query_strings("SELECT count(*)::text FROM other.t") == ["0"], "other.t missing")?;
+    p.cmd().arg("check").assert().success();
     Ok(())
 }

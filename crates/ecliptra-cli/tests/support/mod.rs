@@ -118,7 +118,8 @@ impl Project {
         Command::from_std(self.std_cmd())
     }
 
-    fn std_cmd(&self) -> std::process::Command {
+    /// A plain `std::process::Command`, for runs that are spawned and awaited later.
+    pub fn std_cmd(&self) -> std::process::Command {
         let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("ecliptra"));
         c.current_dir(self.dir.path())
             .env("TEST_DATABASE_URL", &self.url)

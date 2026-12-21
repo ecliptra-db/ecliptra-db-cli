@@ -12,7 +12,7 @@
 //!   the migration in the dev database produces.
 
 use crate::connect::{driver_err, format_db_error};
-use crate::{ident, introspect, PostgresDialect, PostgresDriver, ADVISORY_LOCK_KEY};
+use crate::{acquire_lock, ident, introspect, LockScope, PostgresDialect, PostgresDriver, ADVISORY_LOCK_KEY};
 use ecliptra_core::migrate::{
     self, plan_migrations, AppliedMigration, Execution, MigrationKind, MigrationProgress, MigrationStep,
     TxMode,
@@ -30,12 +30,12 @@ const TABLE: &str = "migration_history";
 const PROGRESS_TABLE: &str = "migration_progress";
 
 /// An index as the live catalog has it.
-struct LiveIndex {
-    valid: bool,
-    definition: String,
+pub(crate) struct LiveIndex {
+    pub valid: bool,
+    pub definition: String,
 }
 
-fn timeout_ms(t: Option<Duration>) -> String {
+pub(crate) fn timeout_ms(t: Option<Duration>) -> String {
     format!("{}ms", t.map_or(0, |t| t.as_millis()))
 }
 
@@ -165,10 +165,7 @@ impl PostgresDriver {
             .map_err(driver_err)?;
         // Session-level lock: held across the per-migration transactions. Same key as the
         // declarative apply, so the two workflows never run concurrently.
-        client
-            .execute("SELECT pg_advisory_lock($1)", &[&ADVISORY_LOCK_KEY])
-            .await
-            .map_err(|e| Error::Driver(format!("waiting for the ecliptra lock: {}", format_db_error(&e))))?;
+        acquire_lock(&client, LockScope::Session, opts.lock_timeout).await?;
         let result = self.run_locked(&mut client, dir, opts).await;
         let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_KEY]).await;
         result
@@ -307,7 +304,11 @@ impl PostgresDriver {
         }
     }
 
-    async fn live_index(&self, client: &Client, index: &QualifiedName) -> Result<Option<LiveIndex>> {
+    pub(crate) async fn live_index(
+        &self,
+        client: &Client,
+        index: &QualifiedName,
+    ) -> Result<Option<LiveIndex>> {
         let row = client
             .query_opt(
                 "SELECT ix.indisvalid, pg_get_indexdef(ix.indexrelid)
@@ -322,7 +323,7 @@ impl PostgresDriver {
         Ok(row.map(|r| LiveIndex { valid: r.get(0), definition: r.get(1) }))
     }
 
-    async fn drop_index_concurrently(&self, client: &Client, index: &QualifiedName) -> Result<()> {
+    pub(crate) async fn drop_index_concurrently(&self, client: &Client, index: &QualifiedName) -> Result<()> {
         let sql =
             format!("DROP INDEX CONCURRENTLY IF EXISTS {}.{}", ident(&index.schema), ident(&index.name));
         tracing::info!("executing: {sql}");
@@ -549,10 +550,7 @@ impl PostgresDriver {
             .batch_execute(&format!("SET lock_timeout = '{}'", timeout_ms(opts.concurrent_lock_timeout)))
             .await
             .map_err(driver_err)?;
-        client
-            .execute("SELECT pg_advisory_lock($1)", &[&ADVISORY_LOCK_KEY])
-            .await
-            .map_err(|e| Error::Driver(format!("waiting for the ecliptra lock: {}", format_db_error(&e))))?;
+        acquire_lock(&client, LockScope::Session, opts.lock_timeout).await?;
         let result = self.resolve_locked(&client, version).await;
         let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_KEY]).await;
         result
