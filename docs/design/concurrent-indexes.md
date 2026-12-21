@@ -1,6 +1,6 @@
 # Design: concurrent index builds (`-- ecliptra:txmode none`)
 
-Status: proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phase 0 implemented, phases 1 to 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -256,7 +256,7 @@ L005, and `NOT VALID` + `VALIDATE` for L004. They follow the same two-phase stru
 
 | Phase | Contents | Done when |
 |---|---|---|
-| 0 | Introspect `indisvalid`, `Index.valid`, L009, invalid index counts as drift. | Fixes the existing "in sync" bug on its own. Ships first. |
+| 0 ✓ | Introspect `indisvalid`, `Index.valid`, L009, invalid index counts as drift. | Implemented. |
 | 1 | `sqlscan` splitter, directive parsing, allow-list and reverse check, `SqlSource.tx_mode`, non-transactional execution with progress, resume, cleanup and verification, `migrate status` and `migrate resolve`, L002/L008 changes. | Hand-written `txmode none` migrations work end to end. |
 | 2 | `migrate new --concurrent-indexes`, `--empty --txmode none`, docs. | Generated two-file migrations. |
 | 3 | Declarative `apply.concurrent_indexes`. | §7. |

@@ -538,7 +538,7 @@ mod tests {
     }
 
     fn idx(def: &str) -> IndexShape {
-        index_shape(&Index { name: "i".into(), definition: def.into() }).expect(def)
+        index_shape(&Index::new("i", def)).expect(def)
     }
 
     #[test]
@@ -558,7 +558,7 @@ mod tests {
 
         let s = idx("CREATE INDEX i ON public.t USING gin (tags) WITH (fastupdate=off)");
         assert_eq!((s.method.as_str(), s.keys.as_slice()), ("gin", ["tags".to_string()].as_slice()));
-        assert!(index_shape(&Index { name: "x".into(), definition: "garbage".into() }).is_none());
+        assert!(index_shape(&Index::new("x", "garbage")).is_none());
     }
 
     #[test]

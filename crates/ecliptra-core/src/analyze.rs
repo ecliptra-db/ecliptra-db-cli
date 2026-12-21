@@ -578,6 +578,15 @@ pub static RULES: &[Rule] = &[
         check: l008_index_replace_window,
     },
     Rule {
+        id: "L009",
+        name: "invalid-index",
+        category: Category::Locking,
+        default_severity: Severity::High,
+        summary: "An index left invalid by a failed concurrent build; the plan drops it and rebuilds it under lock.",
+        covered_by_allow_destructive: false,
+        check: l009_invalid_index,
+    },
+    Rule {
         id: "C001",
         name: "not-null-without-default",
         category: Category::Compatibility,
@@ -921,7 +930,7 @@ fn p005_drop_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
         let recreated = ctx.any_change(
             |c| matches!(c, Change::CreateIndex { table: t, index: x } if t == table && x.name == index.name),
         );
-        if recreated || ctx.table_dropped(table) {
+        if recreated || !index.valid || ctx.table_dropped(table) {
             continue;
         }
         out.push(Draft {
@@ -1024,7 +1033,7 @@ fn l008_index_replace_window(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
         let recreated = ctx.any_change(
             |c| matches!(c, Change::CreateIndex { table: t, index: x } if t == table && x.name == index.name),
         );
-        if recreated && ctx.existing(table) {
+        if recreated && index.valid && ctx.existing(table) {
             out.push(Draft {
                 step: Some(i),
                 object: member(table, &index.name),
@@ -1037,6 +1046,45 @@ fn l008_index_replace_window(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
                 ),
             });
         }
+    }
+}
+
+/// Reported instead of L008 and P005 for an invalid index: it serves no queries, so dropping
+/// it loses nothing, but it is still a sign of a failed (or running) concurrent build.
+fn l009_invalid_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
+    for (i, c) in ctx.changes() {
+        let Change::DropIndex { table, index } = c else { continue };
+        if index.valid || ctx.table_dropped(table) {
+            continue;
+        }
+        let recreated = ctx.any_change(
+            |c| matches!(c, Change::CreateIndex { table: t, index: x } if t == table && x.name == index.name),
+        );
+        let qualified = format!("{}.{}", table.schema, index.name);
+        let (what, hint) = if recreated {
+            (
+                "drops it and builds it again",
+                format!(
+                    "if a concurrent build is still running, let it finish; otherwise run DROP INDEX CONCURRENTLY {qualified} and CREATE INDEX CONCURRENTLY by hand, and ecliptra then sees it as in sync"
+                ),
+            )
+        } else {
+            (
+                "drops it",
+                format!(
+                    "if a concurrent build is still running, let it finish first; DROP INDEX CONCURRENTLY {qualified} avoids the lock"
+                ),
+            )
+        };
+        out.push(Draft {
+            step: Some(i),
+            object: member(table, &index.name),
+            message: format!(
+                "index {} on {table} is invalid (a concurrent build failed or is still running): it serves no queries but is still updated on writes, and a unique one still rejects duplicates; the plan {what}",
+                index.name
+            ),
+            hint: Some(hint),
+        });
     }
 }
 
@@ -1411,7 +1459,7 @@ mod tests {
     }
 
     fn index(name: &str) -> Index {
-        Index { name: name.into(), definition: format!("CREATE INDEX {name} ON public.t USING btree (id)") }
+        Index::new(name, format!("CREATE INDEX {name} ON public.t USING btree (id)"))
     }
 
     fn constraint(name: &str, kind: ConstraintKind, definition: &str) -> Constraint {
@@ -1423,10 +1471,7 @@ mod tests {
     }
 
     fn idx_on(table: &str, name: &str, cols: &str) -> Index {
-        Index {
-            name: name.into(),
-            definition: format!("CREATE INDEX {name} ON public.{table} USING btree ({cols})"),
-        }
+        Index::new(name, format!("CREATE INDEX {name} ON public.{table} USING btree ({cols})"))
     }
 
     fn type_change() -> Change {
@@ -1493,6 +1538,36 @@ mod tests {
             &AnalysisConfig::default(),
         );
         assert_eq!(ids(&r), ["L008", "L002"]);
+    }
+
+    #[test]
+    fn invalid_indexes_are_reported_once() {
+        let mut invalid = index("i");
+        invalid.valid = false;
+        let cfg = AnalysisConfig::default();
+        let r = run(
+            &existing(),
+            vec![
+                Change::DropIndex { table: qn("t"), index: invalid.clone() },
+                Change::CreateIndex { table: qn("t"), index: index("i") },
+            ],
+            &cfg,
+        );
+        // L009 replaces L008; the rebuild itself still blocks writes (L002).
+        assert_eq!(ids(&r), ["L009", "L002"]);
+        assert!(r.findings[0].message.contains("builds it again"), "{}", r.findings[0].message);
+
+        // Dropped for good: L009 replaces P005.
+        let r = run(&existing(), vec![Change::DropIndex { table: qn("t"), index: invalid.clone() }], &cfg);
+        assert_eq!(ids(&r), ["L009"]);
+
+        // Its table is dropped anyway: nothing to say about the index.
+        let r = run(
+            &existing(),
+            vec![Change::DropIndex { table: qn("t"), index: invalid }, Change::DropTable { name: qn("t") }],
+            &cfg,
+        );
+        assert!(!ids(&r).contains(&"L009"));
     }
 
     #[test]
@@ -1643,10 +1718,7 @@ mod tests {
         let mut desired = orders(&[("a", "user_id")], &[PK]);
         desired.indexes.insert(
             "p".into(),
-            Index {
-                name: "p".into(),
-                definition: "CREATE INDEX p ON public.orders USING btree (user_id) WHERE (x)".into(),
-            },
+            Index::new("p", "CREATE INDEX p ON public.orders USING btree (user_id) WHERE (x)"),
         );
         let r = analyze_desired(
             &db(vec![orders(&[("a", "user_id")], &[PK])]),

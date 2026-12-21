@@ -463,10 +463,10 @@ mod tests {
         );
         users.indexes.insert(
             "users_email_idx".into(),
-            Index {
-                name: "users_email_idx".into(),
-                definition: "CREATE INDEX users_email_idx ON public.users USING btree (lower(email))".into(),
-            },
+            Index::new(
+                "users_email_idx",
+                "CREATE INDEX users_email_idx ON public.users USING btree (lower(email))",
+            ),
         );
         let mut orders = Table::new(qn("orders"));
         orders.columns.push(Column::new("id", "bigint"));

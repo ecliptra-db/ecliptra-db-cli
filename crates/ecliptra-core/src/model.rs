@@ -143,4 +143,32 @@ pub struct Index {
     pub name: String,
     /// Engine-normalized, complete `CREATE INDEX` statement.
     pub definition: String,
+    /// `false` for an index the engine doesn't use or trust, such as one left behind by a
+    /// failed or still running `CREATE INDEX CONCURRENTLY` in Postgres. An invalid index is
+    /// never in sync: the plan rebuilds it.
+    #[serde(default = "valid_default")]
+    pub valid: bool,
+}
+
+impl Index {
+    /// A valid index.
+    pub fn new(name: impl Into<String>, definition: impl Into<String>) -> Self {
+        Self { name: name.into(), definition: definition.into(), valid: true }
+    }
+}
+
+fn valid_default() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexes_serialized_before_validity_existed_load_as_valid() {
+        let index: Index = serde_json::from_str(r#"{"name": "i", "definition": "CREATE INDEX i ON t (x)"}"#)
+            .expect("old format");
+        assert!(index.valid);
+    }
 }

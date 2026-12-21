@@ -402,6 +402,24 @@ build). Reads and writes wait for the whole rebuild.
 Safer: build the new definition under a new name with `CREATE INDEX CONCURRENTLY`, drop the
 old one with `DROP INDEX CONCURRENTLY`, and use the new name in the desired schema.
 
+### L009 invalid-index
+
+**Default:** high
+
+**Fires on:** an index that Postgres marks invalid (`pg_index.indisvalid = false`), which the
+plan therefore drops, and rebuilds if the desired schema still has it.
+
+A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` that fails or is cancelled leaves an
+invalid index behind, and one that is still running looks the same. An invalid index serves
+no queries, but it is still updated on every write, and a unique one still rejects
+duplicates. ecliptra never treats it as in sync, so `check` reports drift until it's fixed.
+L008 and P005 don't fire for it.
+
+The plan rebuilds it with a plain `DROP INDEX` and `CREATE INDEX` (L002 also fires), which
+blocks the table. Safer: if a build is still running, let it finish. Otherwise run
+`DROP INDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` by hand (fix the duplicates first
+if a unique build failed). The plan then has nothing to do.
+
 ### C001 not-null-without-default
 
 **Default:** high
