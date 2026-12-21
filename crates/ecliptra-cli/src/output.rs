@@ -32,6 +32,10 @@ pub fn warn_label() -> String {
     err("1;33", "warning:")
 }
 
+pub fn tip_label() -> String {
+    err("1;36", "tip:")
+}
+
 pub fn ok_label() -> String {
     err("1;32", "ok:")
 }

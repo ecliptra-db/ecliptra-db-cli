@@ -7,9 +7,12 @@ use crate::{ask, confirm, output, PlanFormat, EXIT_ANALYSIS};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use ecliptra_core::migrate::{self, MigrationKind, MigrationStep};
+use ecliptra_core::model::QualifiedName;
 use ecliptra_core::{
-    build_plan, Dialect, Driver, MigrateOptions, MigrationDir, MigrationFile, SqlSource, TxMode,
+    build_plan, concurrent_index_steps, Change, Dialect, Driver, MigrateOptions, MigrationDir, MigrationFile,
+    Plan, SqlSource, Step, TxMode,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +27,14 @@ pub enum MigrateCommand {
         /// Create an empty migration to write by hand
         #[arg(long)]
         empty: bool,
+        /// With --empty: `none` starts the file with `-- ecliptra:txmode none`, for
+        /// CREATE INDEX CONCURRENTLY
+        #[arg(long, value_enum, requires = "empty", value_name = "MODE")]
+        txmode: Option<TxModeArg>,
+        /// Put index builds on existing tables into a second migration that builds them with
+        /// CONCURRENTLY, without blocking writes [default: migrations.concurrent_indexes]
+        #[arg(long, conflicts_with = "empty")]
+        concurrent_indexes: bool,
         /// Drops don't fail the analysis
         #[arg(long)]
         allow_destructive: bool,
@@ -87,6 +98,12 @@ pub enum MigrateCommand {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TxModeArg {
+    File,
+    None,
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum StatusFormat {
     Text,
@@ -95,8 +112,14 @@ pub enum StatusFormat {
 
 pub async fn run(cmd: MigrateCommand, driver: &dyn Driver, cfg: &Config) -> Result<ExitCode> {
     match cmd {
-        MigrateCommand::New { name, empty, allow_destructive, analysis } => {
-            new(driver, cfg, &name, empty, &analysis, allow_destructive || cfg.allow_destructive).await
+        MigrateCommand::New { name, empty, txmode, concurrent_indexes, allow_destructive, analysis } => {
+            let opts = NewArgs {
+                empty,
+                no_transaction: txmode == Some(TxModeArg::None),
+                concurrent_indexes: concurrent_indexes || cfg.concurrent_indexes,
+                allow_destructive: allow_destructive || cfg.allow_destructive,
+            };
+            new(driver, cfg, &name, opts, &analysis).await
         }
         MigrateCommand::Status { format } => status(driver, cfg, format).await,
         MigrateCommand::Apply {
@@ -202,90 +225,170 @@ fn utc_timestamp_version(t: SystemTime) -> u64 {
     format!("{year:04}{month:02}{day:02}{h:02}{m:02}{s:02}").parse().unwrap()
 }
 
+struct NewArgs {
+    empty: bool,
+    /// `--txmode none` with `--empty`.
+    no_transaction: bool,
+    concurrent_indexes: bool,
+    allow_destructive: bool,
+}
+
+const TXMODE_NONE_HEADER: &str = "-- ecliptra:txmode none\n";
+
+/// Appends the given plan steps, with their findings as comments, rendered by `render`.
+fn write_steps(
+    content: &mut String,
+    plan: &Plan,
+    steps: &[usize],
+    outcome: Option<&analysis::Outcome>,
+    render: impl Fn(&Step) -> Vec<String>,
+) {
+    for &i in steps {
+        let step = &plan.steps[i];
+        content.push('\n');
+        if step.destructive {
+            content.push_str(&format!("-- WARNING destructive: {}\n", step.description));
+        } else {
+            content.push_str(&format!("-- {}\n", step.description));
+        }
+        for f in outcome.iter().flat_map(|a| a.report.for_step(i)) {
+            content.push_str(&output::finding_comment(f));
+            content.push('\n');
+            if let Some(hint) = &f.hint {
+                content.push_str(&format!("--   hint: {hint}\n"));
+            }
+        }
+        for stmt in render(step) {
+            content.push_str(&format!("{stmt};\n"));
+        }
+    }
+}
+
 async fn new(
     driver: &dyn Driver,
     cfg: &Config,
     name: &str,
-    empty: bool,
+    opts: NewArgs,
     args: &AnalysisArgs,
-    allow_destructive: bool,
 ) -> Result<ExitCode> {
     let name = sanitize(name)?;
     let dir = load_dir(&cfg.migrations_dir, driver.dialect())?;
     let version = next_version(&dir, cfg.version_format)?;
-    let file_name = MigrationFile::file_name_for(MigrationKind::Versioned, version, &name, width(&dir));
-    let mut content = format!("-- ecliptra migration {version}: {name}\n");
+    let width = width(&dir);
+    let file_name = |version: u64, name: &str| {
+        MigrationFile::file_name_for(MigrationKind::Versioned, version, name, width)
+    };
 
     let schema_exists = cfg.paths.iter().any(|p| p.exists() || p.to_string_lossy().contains('*'));
-    if !empty && schema_exists {
-        let desired = driver.load_desired(&crate::read_sources(cfg)?, &cfg.schemas).await?;
-        for obj in &desired.unmanaged {
-            eprintln!("{} {obj} is not managed by ecliptra yet and will be ignored", output::warn_label());
-        }
-        let replay = dir.replay_up_to(dir.latest_version());
-        let migrated = driver.load_desired(&sources(&replay), &cfg.schemas).await?;
-        let plan = build_plan(driver.dialect(), &migrated, &desired)?;
-        if plan.is_empty() {
-            println!("No changes: the migrations already produce the desired schema. Use --empty for a manual migration.");
-            return Ok(ExitCode::SUCCESS);
-        }
-        let outcome = analysis::run(
-            cfg,
-            args,
-            cfg.analysis_mode,
-            allow_destructive,
-            Input {
-                dialect: driver.dialect(),
-                current: &migrated,
-                desired: &desired,
-                plan: &plan,
-                concurrent_indexes: Default::default(),
-            },
-        );
-        if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
-            output::print_findings_titled(a, "Analysis", false);
-            output::print_analysis_failure(a);
-            eprintln!("{} {file_name} was not written", output::error_label());
-            return Ok(ExitCode::from(EXIT_ANALYSIS));
-        }
-        content.push_str("-- Generated from the desired schema. Review before committing.\n");
-        for (i, step) in plan.steps.iter().enumerate() {
-            content.push('\n');
-            if step.destructive {
-                content.push_str(&format!("-- WARNING destructive: {}\n", step.description));
-            } else {
-                content.push_str(&format!("-- {}\n", step.description));
-            }
-            for f in outcome.iter().flat_map(|a| a.report.for_step(i)) {
-                content.push_str(&output::finding_comment(f));
-                content.push('\n');
-                if let Some(hint) = &f.hint {
-                    content.push_str(&format!("--   hint: {hint}\n"));
-                }
-            }
-            for stmt in &step.statements {
-                content.push_str(&format!("{stmt};\n"));
-            }
-        }
-        std::fs::create_dir_all(&cfg.migrations_dir)?;
-        let path = cfg.migrations_dir.join(&file_name);
-        std::fs::write(&path, content)?;
-        println!("created {}\n", path.display());
-        if let Some(a) = &outcome {
-            output::print_findings_titled(a, "Analysis", false);
-        }
-        return Ok(ExitCode::SUCCESS);
-    } else {
-        if !empty {
+    if opts.empty || !schema_exists {
+        if !opts.empty {
             eprintln!("{} no desired schema found; creating an empty migration", output::warn_label());
         }
-        content.push_str("-- Write the migration below. It runs in a single transaction.\n\n");
+        let content = if opts.no_transaction {
+            format!(
+                "{TXMODE_NONE_HEADER}-- ecliptra migration {version}: {name}\n\
+                 -- Each statement runs on its own, outside a transaction. Allowed:\n\
+                 --   CREATE [UNIQUE] INDEX CONCURRENTLY <name> ON <schema>.<table> ...;\n\
+                 --   DROP INDEX CONCURRENTLY [IF EXISTS] <schema>.<name>;\n\
+                 --   SET maintenance_work_mem | max_parallel_maintenance_workers | statement_timeout | lock_timeout = ...;\n\n"
+            )
+        } else {
+            format!(
+                "-- ecliptra migration {version}: {name}\n-- Write the migration below. It runs in a single transaction.\n\n"
+            )
+        };
+        std::fs::create_dir_all(&cfg.migrations_dir)?;
+        let path = cfg.migrations_dir.join(file_name(version, &name));
+        std::fs::write(&path, content)?;
+        println!("created {}", path.display());
+        return Ok(ExitCode::SUCCESS);
     }
 
+    let dialect = driver.dialect();
+    let desired = driver.load_desired(&crate::read_sources(cfg)?, &cfg.schemas).await?;
+    for obj in &desired.unmanaged {
+        eprintln!("{} {obj} is not managed by ecliptra yet and will be ignored", output::warn_label());
+    }
+    let replay = dir.replay_up_to(dir.latest_version());
+    let migrated = driver.load_desired(&sources(&replay), &cfg.schemas).await?;
+    let plan = build_plan(dialect, &migrated, &desired)?;
+    if plan.is_empty() {
+        println!("No changes: the migrations already produce the desired schema. Use --empty for a manual migration.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let candidates = concurrent_index_steps(&plan, &migrated, dialect);
+    let moved = if opts.concurrent_indexes { candidates.clone() } else { BTreeSet::new() };
+    let concurrent_indexes: BTreeSet<QualifiedName> = moved
+        .iter()
+        .filter_map(|&i| match &plan.steps[i].change {
+            Change::CreateIndex { table, index } => {
+                Some(QualifiedName::new(table.schema.clone(), index.name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let regular: Vec<usize> = (0..plan.steps.len()).filter(|i| !moved.contains(i)).collect();
+    let moved: Vec<usize> = moved.into_iter().collect();
+
+    // One file for the regular steps and one for the concurrent builds, which run after it.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut next = version;
+    let outcome = analysis::run(
+        cfg,
+        args,
+        cfg.analysis_mode,
+        opts.allow_destructive,
+        Input { dialect, current: &migrated, desired: &desired, plan: &plan, concurrent_indexes },
+    );
+    if !regular.is_empty() {
+        let mut content = format!(
+            "-- ecliptra migration {next}: {name}\n-- Generated from the desired schema. Review before committing.\n"
+        );
+        write_steps(&mut content, &plan, &regular, outcome.as_ref(), |s| s.statements.clone());
+        files.push((file_name(next, &name), content));
+        next += 1;
+    }
+    if !moved.is_empty() {
+        let name = if regular.is_empty() { name.clone() } else { format!("{name}_indexes") };
+        let mut content = format!(
+            "{TXMODE_NONE_HEADER}-- ecliptra migration {next}: {name}\n\
+             -- Generated from the desired schema. Review before committing.\n\
+             -- Builds indexes with CONCURRENTLY, outside a transaction, so they don't block writes.\n\
+             -- ecliptra resumes this file if it is interrupted, and records it only once every index is valid.\n"
+        );
+        write_steps(&mut content, &plan, &moved, outcome.as_ref(), |s| {
+            dialect.render_concurrent(&s.change).expect("only steps with a concurrent form are moved")
+        });
+        files.push((file_name(next, &name), content));
+    }
+
+    if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
+        output::print_findings_titled(a, "Analysis", false);
+        output::print_analysis_failure(a);
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        let verb = if names.len() == 1 { "was" } else { "were" };
+        eprintln!("{} {} {verb} not written", output::error_label(), names.join(" and "));
+        return Ok(ExitCode::from(EXIT_ANALYSIS));
+    }
     std::fs::create_dir_all(&cfg.migrations_dir)?;
-    let path = cfg.migrations_dir.join(&file_name);
-    std::fs::write(&path, content)?;
-    println!("created {}", path.display());
+    for (file_name, content) in &files {
+        let path = cfg.migrations_dir.join(file_name);
+        std::fs::write(&path, content)?;
+        println!("created {}", path.display());
+    }
+    println!();
+    if let Some(a) = &outcome {
+        output::print_findings_titled(a, "Analysis", false);
+    }
+    if !opts.concurrent_indexes && !candidates.is_empty() {
+        eprintln!(
+            "{} {} index build(s) on existing tables block writes while they run; \
+             --concurrent-indexes puts them in a separate migration built with CONCURRENTLY",
+            output::tip_label(),
+            candidates.len()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
