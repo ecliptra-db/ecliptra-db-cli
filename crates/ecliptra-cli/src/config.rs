@@ -72,6 +72,7 @@ impl AnalysisMode {
 pub struct MigrationsSection {
     pub dir: Option<String>,
     pub version_format: Option<VersionFormat>,
+    pub concurrent_indexes: Option<bool>,
     pub concurrent_lock_timeout: Option<String>,
 }
 
@@ -132,6 +133,9 @@ pub struct Config {
     pub history_schema: String,
     pub migrations_dir: PathBuf,
     pub version_format: VersionFormat,
+    /// `migrate new` writes index builds on existing tables into a separate `txmode none`
+    /// migration, with CONCURRENTLY.
+    pub concurrent_indexes: bool,
     /// Lock wait limit for `txmode none` migrations; `None` waits as long as it takes.
     pub concurrent_lock_timeout: Option<Duration>,
     pub analysis_mode: AnalysisMode,
@@ -214,6 +218,7 @@ impl Config {
             history_schema,
             migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
             version_format: file.migrations.version_format.unwrap_or_default(),
+            concurrent_indexes: file.migrations.concurrent_indexes.unwrap_or(false),
             concurrent_lock_timeout: match file.migrations.concurrent_lock_timeout.as_deref() {
                 None => None,
                 Some(s) => Some(parse_duration(s).context("migrations.concurrent_lock_timeout")?)
@@ -397,6 +402,7 @@ mod tests {
             dir = "db/migrations"
             version_format = "timestamp"
             concurrent_lock_timeout = "1h"
+            concurrent_indexes = true
             "#,
         )
         .unwrap();
@@ -414,6 +420,7 @@ mod tests {
         assert_eq!(cfg.migrations_dir, PathBuf::from("conf/db/migrations"));
         assert_eq!(cfg.version_format, VersionFormat::Timestamp);
         assert_eq!(cfg.concurrent_lock_timeout, Some(Duration::from_secs(3600)));
+        assert!(cfg.concurrent_indexes);
     }
 
     fn analysis_config(toml_text: &str) -> Result<Config> {

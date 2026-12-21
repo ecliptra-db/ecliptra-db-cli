@@ -41,6 +41,12 @@ pub trait Dialect: Send + Sync {
     /// The default recognizes none.
     fn apply_renames(&self, _migration_sql: &str, _db: &mut Database) {}
 
+    /// The statements implementing `change` without blocking writes and outside a
+    /// transaction (`CREATE INDEX CONCURRENTLY` in Postgres), when the engine has such a form.
+    fn render_concurrent(&self, _change: &Change) -> Option<Vec<String>> {
+        None
+    }
+
     /// Splits hand-written SQL into statements and says what each one is, as far as running
     /// it outside a transaction is concerned (see [`crate::migrate::validate`]). The default
     /// treats the whole text as one ordinary statement.

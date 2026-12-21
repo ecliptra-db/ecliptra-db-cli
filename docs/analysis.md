@@ -298,8 +298,9 @@ CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders USING btree (cr
 itself. If the build fails it leaves an invalid index behind, which L009 reports.
 
 In the versioned workflow, put the statement in its own migration that starts with
-`-- ecliptra:txmode none` (see [migrations.md](migrations.md#building-indexes-concurrently)).
-L002 doesn't fire for indexes built that way.
+`-- ecliptra:txmode none`, or let `migrate new --concurrent-indexes` write that migration (see
+[migrations.md](migrations.md#building-indexes-concurrently)). L002 doesn't fire for indexes
+built that way.
 
 ### L003 set-not-null-scan
 

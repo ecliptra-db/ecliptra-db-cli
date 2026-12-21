@@ -285,8 +285,11 @@ pub fn validate_file(file: &MigrationFile, dialect: &dyn Dialect) -> Result<()> 
             }
         }
     }
+    // An empty file is fine (one just created with `migrate new --empty --txmode none`), but
+    // settings alone are probably a mistake.
     if file.tx_mode == TxMode::None
-        && !statements.iter().any(|s| !matches!(s.kind, StatementKind::SessionSetting { .. }))
+        && !statements.is_empty()
+        && statements.iter().all(|s| matches!(s.kind, StatementKind::SessionSetting { .. }))
     {
         return Err(Error::Migration(format!(
             "{}: a `-- ecliptra:txmode none` migration needs at least one index statement",
@@ -733,6 +736,7 @@ mod tests {
             .contains("name the index"));
         assert!(err("V1__a.sql", &format!("{none}SET maintenance_work_mem = '1GB';"))
             .contains("at least one index statement"));
+        assert!(check("V1__a.sql", "-- ecliptra:txmode none\n-- nothing yet\n").is_ok());
         assert!(err("V1__a.sql", "CREATE TABLE t (x int); CREATE INDEX CONCURRENTLY i ON public.t (x);")
             .contains("ecliptra:txmode none"));
         assert!(err("V1__a.sql", "VACUUM t;").contains("can't run in a transaction"));

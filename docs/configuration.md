@@ -32,6 +32,8 @@ fail_on = "high"                 # in fail mode: low | medium | high | critical
 [migrations]                     # versioned workflow (`ecliptra migrate …`)
 dir = "migrations"
 version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYMMDDHHMMSS, UTC)
+# concurrent_indexes = false     # `migrate new` writes index builds on existing tables to a
+                                 # separate migration with CONCURRENTLY (--concurrent-indexes)
 # concurrent_lock_timeout = "1h" # lock wait limit for `-- ecliptra:txmode none` migrations;
                                  # unset or "0" waits as long as it takes
 ```

@@ -263,6 +263,14 @@ impl Dialect for PostgresDialect {
         crate::renames::apply_renames(migration_sql, db)
     }
 
+    fn render_concurrent(&self, change: &Change) -> Option<Vec<String>> {
+        let Change::CreateIndex { index, .. } = change else { return None };
+        // pg_get_indexdef: `CREATE [UNIQUE] INDEX name ON schema.table USING …`.
+        let def = &index.definition;
+        let at = ["CREATE INDEX ", "CREATE UNIQUE INDEX "].iter().find(|p| def.starts_with(**p))?.len();
+        Some(vec![format!("{}CONCURRENTLY {}", &def[..at], &def[at..])])
+    }
+
     fn split_statements(&self, sql: &str) -> Vec<ecliptra_core::Statement> {
         crate::sqlscan::split_statements(sql)
     }
@@ -271,6 +279,32 @@ impl Dialect for PostgresDialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_index_builds_concurrently() {
+        let create = |def: &str| Change::CreateIndex {
+            table: QualifiedName::new("public", "users"),
+            index: ecliptra_core::model::Index::new("i", def),
+        };
+        assert_eq!(
+            PostgresDialect
+                .render_concurrent(&create("CREATE UNIQUE INDEX i ON public.users USING btree (email)")),
+            Some(vec!["CREATE UNIQUE INDEX CONCURRENTLY i ON public.users USING btree (email)".to_string()])
+        );
+        assert_eq!(
+            PostgresDialect.render_concurrent(&create("CREATE INDEX i ON public.users USING btree (name)")),
+            Some(vec!["CREATE INDEX CONCURRENTLY i ON public.users USING btree (name)".to_string()])
+        );
+        assert_eq!(PostgresDialect.render_concurrent(&create("garbage")), None);
+        // What it renders passes the txmode none allow-list.
+        let sql = &PostgresDialect
+            .render_concurrent(&create("CREATE INDEX i ON public.users USING btree (name)"))
+            .unwrap()[0];
+        assert!(matches!(
+            crate::sqlscan::split_statements(sql)[0].kind,
+            ecliptra_core::StatementKind::CreateIndexConcurrently { .. }
+        ));
+    }
 
     #[test]
     fn quoting() {

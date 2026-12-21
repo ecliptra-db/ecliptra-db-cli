@@ -30,6 +30,9 @@ error.
 ```sh
 ecliptra migrate new add_orders           # generate V0004__add_orders.sql from schema/
 ecliptra migrate new backfill --empty     # empty file for hand-written SQL
+ecliptra migrate new indexes --concurrent-indexes   # index builds on existing tables go into a
+                                          # second file, built with CONCURRENTLY
+ecliptra migrate new idx --empty --txmode none      # empty file for hand-written concurrent builds
 ecliptra migrate status                   # applied / pending / squashed, per file
 ecliptra migrate apply [--dry-run] [-y] [--to 7] [--format text|sql|json] [--analysis warn|fail|off]
 ecliptra migrate squash [--to 7] [--name baseline] [--keep-files] [--force]
@@ -66,6 +69,26 @@ CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders (created_at);
 
 Each statement then runs on its own. The comment must come before the first statement; a
 misspelled `-- ecliptra:` comment is an error.
+
+**Generating it.** `migrate new --concurrent-indexes` (or `concurrent_indexes = true` under
+`[migrations]`) writes the plan as two files:
+
+```console
+$ ecliptra migrate new add_orders --concurrent-indexes
+created migrations/V0004__add_orders.sql           # everything else, in one transaction
+created migrations/V0005__add_orders_indexes.sql   # -- ecliptra:txmode none + CREATE INDEX CONCURRENTLY
+```
+
+Only index builds on tables that already exist move to the second file. These stay in the
+first:
+
+- indexes on tables created in the same migration (they're empty, so a plain build is fast);
+- an index re-created under the same name because its definition changed (a concurrent build
+  can't reuse a name that still exists; L008 explains the alternative);
+- a unique index on a table that a new foreign key references, because the key may need it.
+
+If only index builds change, a single `txmode none` file is written. Without the flag,
+`migrate new` prints a tip when some index builds could move.
 
 **What such a file may contain.** Only statements ecliptra can resume and check:
 

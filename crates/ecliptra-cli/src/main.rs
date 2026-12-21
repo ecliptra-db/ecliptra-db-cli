@@ -376,6 +376,9 @@ fail_on = "high"   # in fail mode: low | medium | high | critical
 [migrations]
 dir = "migrations"
 version_format = "sequence"   # or "timestamp" (YYYYMMDDHHMMSS)
+# `migrate new` puts index builds on existing tables into a separate migration that builds
+# them with CREATE INDEX CONCURRENTLY, so they don't block writes (like --concurrent-indexes).
+# concurrent_indexes = true
 # How long `-- ecliptra:txmode none` migrations (CREATE INDEX CONCURRENTLY) may wait for
 # locks. Unset or "0": as long as it takes; such builds don't block reads or writes.
 # concurrent_lock_timeout = "1h"

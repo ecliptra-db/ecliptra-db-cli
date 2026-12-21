@@ -1,6 +1,6 @@
 # Design: concurrent index builds (`-- ecliptra:txmode none`)
 
-Status: phases 0 and 1 implemented, phases 2 and 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phases 0 to 2 implemented, phase 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -258,7 +258,7 @@ L005, and `NOT VALID` + `VALIDATE` for L004. They follow the same two-phase stru
 |---|---|---|
 | 0 ✓ | Introspect `indisvalid`, `Index.valid`, L009, invalid index counts as drift. | Implemented. |
 | 1 ✓ | `sqlscan` splitter, directive parsing, allow-list and reverse check, `SqlSource.tx_mode`, non-transactional execution with progress, resume, cleanup and verification, `migrate status` and `migrate resolve`, L002/L008 changes. | Implemented; see §11 for where it differs from this plan. |
-| 2 | `migrate new --concurrent-indexes`, `--empty --txmode none`, docs. | Generated two-file migrations. |
+| 2 ✓ | `migrate new --concurrent-indexes`, `--empty --txmode none`, docs. | Implemented; see §12. |
 | 3 | Declarative `apply.concurrent_indexes`. | §7. |
 
 Documentation to update: `migrations.md` (remove the "not supported yet" limitation; add a
@@ -345,3 +345,21 @@ Decisions taken, and differences from the plan above:
 - **Not done:** rejecting `CONCURRENTLY` in desired-schema files. It is harmless there: a file
   holding only that statement loads normally, and in a larger file Postgres rejects it with its
   own error. Also not done: the declarative-apply deadlock test, which belongs to phase 3.
+
+## 12. Phase 2 as implemented
+
+Implemented as planned in §6, with these additions:
+
+- **The rule for what moves lives in core** (`plan::concurrent_index_steps`), so other engines
+  reuse it through `Dialect::render_concurrent`. On top of the rules in §6, a **unique** index
+  on a table that a foreign key added by the same plan references stays in the transactional
+  file. The key may need the index, and the transactional file runs first. An index whose
+  definition the dialect can't read counts as unique.
+- **One analysis for both files.** The plan is analyzed once, with the moved indexes marked as
+  concurrent, and each finding is written into the file that holds its step. A failing
+  analysis writes neither file.
+- **A tip** is printed when the flag is off and some index builds could move.
+- **An empty `txmode none` file is valid**, so `migrate new --empty --txmode none` can be
+  committed and filled in later. A file holding only `SET` statements is still an error.
+- `--txmode` needs `--empty`, and `--concurrent-indexes` conflicts with it.
+

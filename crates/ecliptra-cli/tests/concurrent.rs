@@ -40,6 +40,19 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
         ),
         ("invalid_files_are_refused_before_anything_runs", invalid_files_are_refused_before_anything_runs),
         ("squash_and_rebase_over_concurrent_migrations", squash_and_rebase_over_concurrent_migrations),
+        (
+            "new_splits_index_builds_into_a_concurrent_migration",
+            new_splits_index_builds_into_a_concurrent_migration,
+        ),
+        (
+            "new_suggests_concurrent_indexes_and_reads_the_config",
+            new_suggests_concurrent_indexes_and_reads_the_config,
+        ),
+        (
+            "new_with_only_index_builds_writes_one_concurrent_file",
+            new_with_only_index_builds_writes_one_concurrent_file,
+        ),
+        ("new_empty_txmode_none", new_empty_txmode_none),
     ];
     cases
         .iter()
@@ -335,5 +348,114 @@ fn squash_and_rebase_over_concurrent_migrations(server: &Server) -> Result<(), F
     let out = old.cmd_on(&fresh).args(["migrate", "apply", "--yes"]).output().unwrap();
     ensure(out.status.success(), stderr(&out))?;
     ensure(indexes(&fresh) == ["users_name_idx valid"], format!("{:?}", indexes(&fresh)))?;
+    Ok(())
+}
+
+const DESIRED: &str = "CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL, name text, age int);
+CREATE INDEX users_name_idx ON users (name);
+CREATE UNIQUE INDEX users_email_key ON users (email);
+CREATE TABLE orders (id bigint PRIMARY KEY, user_email text REFERENCES users (email));
+CREATE INDEX orders_user_email_idx ON orders (user_email);
+";
+
+fn new_splits_index_builds_into_a_concurrent_migration(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.migration("V0001__users.sql", USERS);
+    p.schema(DESIRED);
+    let out = p.cmd().args(["migrate", "new", "add_orders", "--concurrent-indexes"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(
+        p.migration_files() == ["V0001__users.sql", "V0002__add_orders.sql", "V0003__add_orders_indexes.sql"],
+        format!("{:?}", p.migration_files()),
+    )?;
+
+    let regular = p.read_migration("V0002__add_orders.sql");
+    for expected in [
+        "ADD COLUMN age",
+        "CREATE TABLE public.orders",
+        // Empty new table: a plain build.
+        "CREATE INDEX orders_user_email_idx ON public.orders",
+        // The new foreign key may need it, so it stays in the transaction.
+        "CREATE UNIQUE INDEX users_email_key ON public.users",
+        "FOREIGN KEY (user_email) REFERENCES public.users(email)",
+    ] {
+        ensure(regular.contains(expected), format!("missing {expected:?} in:\n{regular}"))?;
+    }
+    let statements = regular.lines().filter(|l| !l.starts_with("--")).collect::<Vec<_>>().join("\n");
+    ensure(!statements.contains("users_name_idx") && !statements.contains("CONCURRENTLY"), regular.clone())?;
+
+    let concurrent = p.read_migration("V0003__add_orders_indexes.sql");
+    ensure(concurrent.starts_with("-- ecliptra:txmode none\n"), concurrent.clone())?;
+    ensure(
+        concurrent.contains("CREATE INDEX CONCURRENTLY users_name_idx ON public.users USING btree (name);"),
+        concurrent.clone(),
+    )?;
+    ensure(!concurrent.contains("L002"), format!("concurrent builds aren't blocking:\n{concurrent}"))?;
+
+    // Both run, on a database with data, and produce the desired schema.
+    p.cmd().args(["migrate", "apply", "--yes", "--to", "1"]).assert().success();
+    p.exec("INSERT INTO users SELECT g, 'u' || g || '@x', 'n' || g FROM generate_series(1, 1000) g");
+    let out = apply(&p, &[]);
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(history(&p) == ["1 executed", "2 executed", "3 executed"], format!("{:?}", history(&p)))?;
+    p.cmd().arg("check").assert().success();
+    p.cmd()
+        .args(["migrate", "new", "again", "--concurrent-indexes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No changes"));
+    Ok(())
+}
+
+fn new_suggests_concurrent_indexes_and_reads_the_config(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.migration("V0001__users.sql", USERS);
+    p.schema(DESIRED);
+    let out = p.cmd().args(["migrate", "new", "add_orders"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(stderr(&out).contains("tip: 1 index build(s) on existing tables block writes"), stderr(&out))?;
+    ensure(
+        p.migration_files() == ["V0001__users.sql", "V0002__add_orders.sql"],
+        format!("{:?}", p.migration_files()),
+    )?;
+    let file = p.read_migration("V0002__add_orders.sql");
+    ensure(file.contains("[high L002]") && file.contains("ecliptra:txmode none"), file.clone())?;
+
+    std::fs::remove_file(p.path().join("migrations/V0002__add_orders.sql")).unwrap();
+    p.write_config("\n[migrations]\nconcurrent_indexes = true\n");
+    let out = p.cmd().args(["migrate", "new", "add_orders"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(!stderr(&out).contains("tip:"), stderr(&out))?;
+    ensure(p.migration_files().len() == 3, format!("{:?}", p.migration_files()))?;
+    Ok(())
+}
+
+fn new_with_only_index_builds_writes_one_concurrent_file(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.migration("V0001__users.sql", USERS);
+    p.schema(&format!("{USERS}CREATE INDEX users_name_idx ON users (name);\n"));
+    let out = p.cmd().args(["migrate", "new", "name_index", "--concurrent-indexes"]).output().unwrap();
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(
+        p.migration_files() == ["V0001__users.sql", "V0002__name_index.sql"],
+        format!("{:?}", p.migration_files()),
+    )?;
+    let file = p.read_migration("V0002__name_index.sql");
+    ensure(file.starts_with("-- ecliptra:txmode none\n-- ecliptra migration 2: name_index\n"), file.clone())?;
+    let out = apply(&p, &[]);
+    ensure(out.status.success(), stderr(&out))?;
+    ensure(indexes(&p) == ["users_name_idx valid"], format!("{:?}", indexes(&p)))?;
+    Ok(())
+}
+
+fn new_empty_txmode_none(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.cmd().args(["migrate", "new", "indexes", "--empty", "--txmode", "none"]).assert().success();
+    let file = p.read_migration("V0001__indexes.sql");
+    ensure(file.starts_with("-- ecliptra:txmode none\n"), file.clone())?;
+    // Valid while still empty.
+    p.cmd().args(["migrate", "status"]).assert().success().stdout(predicate::str::contains("pending"));
+    p.cmd().args(["migrate", "new", "x", "--txmode", "none"]).assert().failure();
+    p.cmd().args(["migrate", "new", "x", "--empty", "--concurrent-indexes"]).assert().failure();
     Ok(())
 }

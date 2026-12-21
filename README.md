@@ -85,9 +85,9 @@ ecliptra migrate status
 ```
 
 Index builds that mustn't block writes go in a migration that starts with
-`-- ecliptra:txmode none`, written with `CREATE INDEX CONCURRENTLY`. ecliptra runs it
-statement by statement, resumes it if it's interrupted, and records it only once the indexes
-check out.
+`-- ecliptra:txmode none`, written with `CREATE INDEX CONCURRENTLY`. `migrate new
+--concurrent-indexes` writes it for you. ecliptra runs it statement by statement, resumes it
+if it's interrupted, and records it only once the indexes check out.
 
 After many migrations, `ecliptra migrate squash` folds them into one baseline,
 `B0042__baseline.sql`. `migrate apply` handles it on its own:
