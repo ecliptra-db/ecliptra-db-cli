@@ -84,6 +84,11 @@ ecliptra migrate apply                   # run pending files, one transaction ea
 ecliptra migrate status
 ```
 
+Index builds that mustn't block writes go in a migration that starts with
+`-- ecliptra:txmode none`, written with `CREATE INDEX CONCURRENTLY`. ecliptra runs it
+statement by statement, resumes it if it's interrupted, and records it only once the indexes
+check out.
+
 After many migrations, `ecliptra migrate squash` folds them into one baseline,
 `B0042__baseline.sql`. `migrate apply` handles it on its own:
 
@@ -106,7 +111,7 @@ More in [docs/migrations.md](docs/migrations.md).
 | `check` | Drift gate: exit 0 in sync, 2 drift, 3 analysis failed. |
 | `analyze` | Print only the analysis findings (fails by default). |
 | `rules` | List the analysis rules and their severities. |
-| `migrate new \| apply \| status \| squash` | Versioned migrations, see above. |
+| `migrate new \| apply \| status \| squash \| resolve` | Versioned migrations, see above. |
 
 `plan`, `apply`, `check`, `analyze`, `migrate new` and `migrate apply` accept
 `--analysis off|warn|fail` and `--fail-on <severity>`.

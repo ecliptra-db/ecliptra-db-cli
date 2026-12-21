@@ -23,7 +23,7 @@
 
 | Guarantee | How |
 |---|---|
-| All or nothing | The whole plan runs in a single transaction (Postgres has transactional DDL). |
+| All or nothing | The whole plan runs in a single transaction (Postgres has transactional DDL). Each versioned migration runs in its own. A `-- ecliptra:txmode none` migration runs statement by statement and is resumed, cleaned up and verified instead ([details](migrations.md#building-indexes-concurrently)). |
 | One applier at a time | `pg_advisory_xact_lock` on a fixed key. Concurrent runs (CI, operator replicas) queue up to `lock_timeout`, then fail. |
 | What you reviewed is what runs | The plan is recomputed under the lock. If its fingerprint differs from the printed one, apply aborts. |
 | Risky changes are flagged | Every plan is [analyzed](analysis.md) for destructive, locking and breaking changes. With `--analysis fail` they stop `apply` (exit code 3). |

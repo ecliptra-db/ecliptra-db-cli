@@ -293,7 +293,13 @@ struct Computed {
 
 impl Computed {
     fn input<'a>(&'a self, dialect: &'a dyn ecliptra_core::Dialect) -> analysis::Input<'a> {
-        analysis::Input { dialect, current: &self.current, desired: &self.desired, plan: &self.plan }
+        analysis::Input {
+            dialect,
+            current: &self.current,
+            desired: &self.desired,
+            plan: &self.plan,
+            concurrent_indexes: Default::default(),
+        }
     }
 
     /// Analyzes with the configured mode (`--analysis`, else `analysis.mode`).
@@ -322,16 +328,21 @@ pub(crate) fn read_sources(cfg: &Config) -> Result<Vec<SqlSource>> {
     let mut sources = Vec::new();
     for path in config::collect_sql_files(&cfg.paths)? {
         let sql = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        sources.push(SqlSource { name: path.display().to_string(), sql });
+        sources.push(SqlSource::new(path.display().to_string(), sql));
     }
     Ok(sources)
 }
 
 pub(crate) fn confirm(n: usize) -> Result<bool> {
+    ask(&format!("Apply {n} change(s)?"))
+}
+
+/// Asks a yes/no question on the terminal; refuses in non-interactive sessions.
+pub(crate) fn ask(question: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
-        bail!("refusing to apply without confirmation in a non-interactive session; pass --yes");
+        bail!("refusing to continue without confirmation in a non-interactive session; pass --yes");
     }
-    eprint!("Apply {n} change(s)? [y/N] ");
+    eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
@@ -365,6 +376,9 @@ fail_on = "high"   # in fail mode: low | medium | high | critical
 [migrations]
 dir = "migrations"
 version_format = "sequence"   # or "timestamp" (YYYYMMDDHHMMSS)
+# How long `-- ecliptra:txmode none` migrations (CREATE INDEX CONCURRENTLY) may wait for
+# locks. Unset or "0": as long as it takes; such builds don't block reads or writes.
+# concurrent_lock_timeout = "1h"
 "#;
 
 const SCHEMA_TEMPLATE: &str = r#"-- Desired state of the database. Edit, then run `ecliptra plan`.

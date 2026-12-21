@@ -12,16 +12,17 @@ mod dialect;
 mod introspect;
 mod migrations;
 mod renames;
+mod sqlscan;
 
 pub use connect::ConnInfo;
 pub use dialect::{ident, PostgresDialect};
 
 use async_trait::async_trait;
 use connect::{driver_err, format_db_error};
-use ecliptra_core::migrate::AppliedMigration;
+use ecliptra_core::migrate::{AppliedMigration, MigrationProgress, TxMode};
 use ecliptra_core::{
     build_plan, ApplyOptions, ApplyReport, Database, Dialect, Driver, Error, MigrateOptions, MigrateReport,
-    MigrationDir, Result, SqlSource,
+    MigrationDir, ResolveReport, Result, SqlSource,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -66,10 +67,20 @@ impl PostgresDriver {
     ) -> Result<Database> {
         let mut client = self.dev.with_dbname(dbname).connect().await?;
         for src in sources {
-            client.batch_execute(&src.sql).await.map_err(|e| Error::DesiredSchema {
+            let err = |e: tokio_postgres::Error| Error::DesiredSchema {
                 source_name: src.name.clone(),
                 message: format_db_error(&e),
-            })?;
+            };
+            match src.tx_mode {
+                TxMode::File => client.batch_execute(&src.sql).await.map_err(err)?,
+                // One statement at a time: CONCURRENTLY can't run in the implicit transaction of
+                // a multi-statement batch.
+                TxMode::None => {
+                    for stmt in PostgresDialect.split_statements(&src.sql) {
+                        client.batch_execute(&stmt.sql).await.map_err(err)?;
+                    }
+                }
+            }
         }
         let tx = client.transaction().await.map_err(driver_err)?;
         let db = introspect::introspect(&tx, schemas).await?;
@@ -206,6 +217,15 @@ impl Driver for PostgresDriver {
     async fn migration_history(&self) -> Result<Vec<AppliedMigration>> {
         let client = self.target.connect().await?;
         self.read_history(&client).await
+    }
+
+    async fn migration_progress(&self) -> Result<Vec<MigrationProgress>> {
+        let client = self.target.connect().await?;
+        self.read_progress(&client).await
+    }
+
+    async fn resolve_rolled_back(&self, version: u64, opts: &MigrateOptions) -> Result<ResolveReport> {
+        self.resolve(version, opts).await
     }
 
     async fn migrate(&self, dir: &MigrationDir, opts: &MigrateOptions) -> Result<MigrateReport> {

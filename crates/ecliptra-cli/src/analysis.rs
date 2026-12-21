@@ -2,7 +2,9 @@
 
 use crate::config::{AnalysisMode, Config};
 use ecliptra_core::analyze::{self, AnalysisContext, Report, Severity};
+use ecliptra_core::model::QualifiedName;
 use ecliptra_core::{Database, Dialect, Plan};
+use std::collections::BTreeSet;
 
 /// `--analysis` and `--fail-on`, shared by `plan`, `apply` and `check`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -61,6 +63,8 @@ pub struct Input<'a> {
     pub current: &'a Database,
     pub desired: &'a Database,
     pub plan: &'a Plan,
+    /// Indexes built or dropped with CONCURRENTLY (by a `txmode none` migration).
+    pub concurrent_indexes: BTreeSet<QualifiedName>,
 }
 
 /// Analyzes `plan`, or returns `None` when the analysis is off. `default_mode` applies when
@@ -83,6 +87,7 @@ pub fn run(
         desired: input.desired,
         plan: input.plan,
         dialect: input.dialect,
+        concurrent_indexes: input.concurrent_indexes,
     };
     let report = analyze::analyze(&ctx, &analysis_cfg);
     Some(Outcome { mode, fail_on: args.fail_on.unwrap_or(cfg.fail_on), report })

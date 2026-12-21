@@ -11,8 +11,10 @@ use crate::config::{AnalysisMode, Config};
 use crate::output;
 use ecliptra_core::analyze::Severity;
 use ecliptra_core::migrate::{MigrationKind, MigrationPlan, MigrationStep};
+use ecliptra_core::model::QualifiedName;
+use ecliptra_core::TxMode;
 use ecliptra_core::{build_plan, Database, Driver, MigrationDir, MigrationFile, Plan, SqlSource};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The analysis of one migration file.
 pub struct FileAnalysis {
@@ -102,7 +104,15 @@ impl MigrationAnalysis {
 }
 
 fn sources(files: &[&MigrationFile]) -> Vec<SqlSource> {
-    files.iter().map(|f| SqlSource { name: f.file_name.clone(), sql: f.sql.clone() }).collect()
+    files.iter().map(|f| SqlSource::from(*f)).collect()
+}
+
+/// The indexes a `txmode none` migration builds or drops with CONCURRENTLY.
+fn concurrent_indexes(dialect: &dyn ecliptra_core::Dialect, file: &MigrationFile) -> BTreeSet<QualifiedName> {
+    if file.tx_mode != TxMode::None {
+        return BTreeSet::new();
+    }
+    dialect.split_statements(&file.sql).iter().filter_map(|s| s.kind.index()).collect()
 }
 
 /// Replays migration files in the dev database, remembering results: the schema after one
@@ -193,7 +203,13 @@ pub async fn analyze_pending(
                     args,
                     mode,
                     allow_destructive,
-                    Input { dialect, current: &current, desired: &after, plan: &plan },
+                    Input {
+                        dialect,
+                        current: &current,
+                        desired: &after,
+                        plan: &plan,
+                        concurrent_indexes: concurrent_indexes(dialect, file),
+                    },
                 )
                 .expect("analysis is on");
                 existing = Some(restrict_to(&after, &current));

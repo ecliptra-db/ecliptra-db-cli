@@ -189,6 +189,9 @@ pub struct AnalysisContext<'a> {
     pub plan: &'a Plan,
     /// Answers engine-specific questions (casts, volatility, index definitions).
     pub dialect: &'a dyn Dialect,
+    /// Indexes (`schema.index`) that a `txmode none` migration builds or drops with
+    /// `CONCURRENTLY`: they don't lock the table, so L002 and L008 skip them.
+    pub concurrent_indexes: BTreeSet<QualifiedName>,
 }
 
 /// An index or index-backed constraint of a desired table, as the P rules compare them.
@@ -214,6 +217,10 @@ impl AnalysisContext<'_> {
 
     fn any_change(&self, pred: impl Fn(&Change) -> bool) -> bool {
         self.plan.steps.iter().any(|s| pred(&s.change))
+    }
+
+    fn concurrent(&self, table: &QualifiedName, index: &str) -> bool {
+        self.concurrent_indexes.contains(&QualifiedName::new(table.schema.clone(), index.to_string()))
     }
 
     fn table_dropped(&self, table: &QualifiedName) -> bool {
@@ -756,7 +763,7 @@ fn d004_drop_enum(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
 fn l002_non_concurrent_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
     for (i, c) in ctx.changes() {
         if let Change::CreateIndex { table, index } = c {
-            if ctx.existing(table) {
+            if ctx.existing(table) && !ctx.concurrent(table, &index.name) {
                 out.push(Draft {
                     step: Some(i),
                     object: member(table, &index.name),
@@ -765,7 +772,7 @@ fn l002_non_concurrent_index(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
                         index.name
                     ),
                     hint: Some(
-                        "create it beforehand with CREATE INDEX CONCURRENTLY (same name and definition, outside a transaction); ecliptra then sees it as in sync".into(),
+                        "create it beforehand with CREATE INDEX CONCURRENTLY (same name and definition, outside a transaction), or in a migration that starts with `-- ecliptra:txmode none`; ecliptra then sees it as in sync".into(),
                     ),
                 });
             }
@@ -1033,7 +1040,7 @@ fn l008_index_replace_window(ctx: &AnalysisContext, out: &mut Vec<Draft>) {
         let recreated = ctx.any_change(
             |c| matches!(c, Change::CreateIndex { table: t, index: x } if t == table && x.name == index.name),
         );
-        if recreated && index.valid && ctx.existing(table) {
+        if recreated && index.valid && ctx.existing(table) && !ctx.concurrent(table, &index.name) {
             out.push(Draft {
                 step: Some(i),
                 object: member(table, &index.name),
@@ -1451,7 +1458,14 @@ mod tests {
     ) -> Report {
         let plan = plan(changes);
         let dialect = TestDialect { traits };
-        analyze(&AnalysisContext { current, desired, plan: &plan, dialect: &dialect }, cfg)
+        let ctx = AnalysisContext {
+            current,
+            desired,
+            plan: &plan,
+            dialect: &dialect,
+            concurrent_indexes: BTreeSet::new(),
+        };
+        analyze(&ctx, cfg)
     }
 
     fn ids(r: &Report) -> Vec<&'static str> {

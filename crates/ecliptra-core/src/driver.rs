@@ -2,9 +2,10 @@
 
 use crate::analyze::{ChangeTraits, IndexShape};
 use crate::diff::Change;
+use crate::error::Error;
 use crate::error::Result;
-use crate::migrate::{AppliedMigration, MigrationDir};
-use crate::model::{Constraint, Database, Index};
+use crate::migrate::{AppliedMigration, MigrationDir, MigrationFile, MigrationProgress, TxMode};
+use crate::model::{Constraint, Database, Index, QualifiedName};
 use crate::plan::Plan;
 use async_trait::async_trait;
 use serde::Serialize;
@@ -39,6 +40,51 @@ pub trait Dialect: Send + Sync {
     /// the migration, so that analyzing the migration sees renames rather than drop + create.
     /// The default recognizes none.
     fn apply_renames(&self, _migration_sql: &str, _db: &mut Database) {}
+
+    /// Splits hand-written SQL into statements and says what each one is, as far as running
+    /// it outside a transaction is concerned (see [`crate::migrate::validate`]). The default
+    /// treats the whole text as one ordinary statement.
+    fn split_statements(&self, sql: &str) -> Vec<Statement> {
+        vec![Statement { sql: sql.to_string(), kind: StatementKind::Other { transactional: true } }]
+    }
+}
+
+/// One statement of hand-written SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// The statement text, without the trailing `;`.
+    pub sql: String,
+    pub kind: StatementKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatementKind {
+    /// `CREATE [UNIQUE] INDEX CONCURRENTLY <name> ON <schema>.<table> …`. The index lives in
+    /// the table's schema.
+    CreateIndexConcurrently { index: String, table: QualifiedName },
+    /// `DROP INDEX CONCURRENTLY [IF EXISTS] <schema>.<name>`.
+    DropIndexConcurrently { index: QualifiedName },
+    /// A session setting that a `txmode none` migration may change for its index builds.
+    SessionSetting { name: String },
+    /// A concurrent index statement in a form that can't be resumed and verified safely,
+    /// such as an unnamed index or an unqualified table.
+    Unsupported { reason: String },
+    /// Anything else. `transactional` is false for statements that can't run in a
+    /// transaction block.
+    Other { transactional: bool },
+}
+
+impl StatementKind {
+    /// The index statement's target as `schema.index`, if it is one.
+    pub fn index(&self) -> Option<QualifiedName> {
+        match self {
+            StatementKind::CreateIndexConcurrently { index, table } => {
+                Some(QualifiedName::new(table.schema.clone(), index.clone()))
+            }
+            StatementKind::DropIndexConcurrently { index } => Some(index.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A named piece of desired-state SQL (usually one file).
@@ -46,6 +92,20 @@ pub trait Dialect: Send + Sync {
 pub struct SqlSource {
     pub name: String,
     pub sql: String,
+    /// [`TxMode::None`] runs the statements one by one, which `CONCURRENTLY` needs.
+    pub tx_mode: TxMode,
+}
+
+impl SqlSource {
+    pub fn new(name: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self { name: name.into(), sql: sql.into(), tx_mode: TxMode::File }
+    }
+}
+
+impl From<&MigrationFile> for SqlSource {
+    fn from(f: &MigrationFile) -> Self {
+        Self { name: f.file_name.clone(), sql: f.sql.clone(), tx_mode: f.tx_mode }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +145,10 @@ pub struct MigrateOptions {
     /// Compare the live schema with a baseline before recording it without executing it.
     pub verify_baselines: bool,
     pub lock_timeout: Duration,
+    /// How long a statement of a `txmode none` migration may wait for locks. `None` waits as
+    /// long as it takes: a concurrent build waits for older transactions but doesn't block
+    /// reads or writes meanwhile.
+    pub concurrent_lock_timeout: Option<Duration>,
     pub applied_by: String,
 }
 
@@ -96,9 +160,22 @@ impl Default for MigrateOptions {
             expected_fingerprint: None,
             verify_baselines: true,
             lock_timeout: Duration::from_secs(10),
+            concurrent_lock_timeout: None,
             applied_by: "ecliptra".into(),
         }
     }
+}
+
+/// What `migrate resolve --rolled-back` did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ResolveReport {
+    /// Indexes built by the migration and dropped again.
+    pub dropped: Vec<String>,
+    /// Indexes that may have been built by the interrupted statement but weren't dropped,
+    /// because they are valid and nothing proves the migration built them.
+    pub left_in_place: Vec<String>,
+    /// Indexes the migration dropped. They aren't restored.
+    pub not_restored: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +220,21 @@ pub trait Driver: Send + Sync {
 
     /// Non-superseded rows of the migration history (empty if it does not exist yet).
     async fn migration_history(&self) -> Result<Vec<AppliedMigration>>;
+
+    /// Partly applied `txmode none` migrations (empty if there are none, or if the driver
+    /// doesn't support them).
+    async fn migration_progress(&self) -> Result<Vec<MigrationProgress>> {
+        Ok(Vec::new())
+    }
+
+    /// Abandons the partly applied migration `version`: drops the indexes it built and
+    /// forgets its progress, so that a corrected file can run from the start.
+    async fn resolve_rolled_back(&self, version: u64, _opts: &MigrateOptions) -> Result<ResolveReport> {
+        Err(Error::Migration(format!(
+            "{} has no partly applied migrations to resolve (version {version})",
+            self.name()
+        )))
+    }
 
     /// Applies pending versioned migrations (see [`crate::migrate`]).
     ///

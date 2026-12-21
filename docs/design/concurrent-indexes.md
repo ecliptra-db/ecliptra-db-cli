@@ -1,6 +1,6 @@
 # Design: concurrent index builds (`-- ecliptra:txmode none`)
 
-Status: phase 0 implemented, phases 1 to 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
+Status: phases 0 and 1 implemented, phases 2 and 3 proposed · Scope: `ecliptra-core`, `ecliptra-postgres`, `ecliptra-cli`
 
 ## 1. Goal
 
@@ -257,7 +257,7 @@ L005, and `NOT VALID` + `VALIDATE` for L004. They follow the same two-phase stru
 | Phase | Contents | Done when |
 |---|---|---|
 | 0 ✓ | Introspect `indisvalid`, `Index.valid`, L009, invalid index counts as drift. | Implemented. |
-| 1 | `sqlscan` splitter, directive parsing, allow-list and reverse check, `SqlSource.tx_mode`, non-transactional execution with progress, resume, cleanup and verification, `migrate status` and `migrate resolve`, L002/L008 changes. | Hand-written `txmode none` migrations work end to end. |
+| 1 ✓ | `sqlscan` splitter, directive parsing, allow-list and reverse check, `SqlSource.tx_mode`, non-transactional execution with progress, resume, cleanup and verification, `migrate status` and `migrate resolve`, L002/L008 changes. | Implemented; see §11 for where it differs from this plan. |
 | 2 | `migrate new --concurrent-indexes`, `--empty --txmode none`, docs. | Generated two-file migrations. |
 | 3 | Declarative `apply.concurrent_indexes`. | §7. |
 
@@ -316,3 +316,32 @@ Integration (compose Postgres, CI matrix 13 to 18):
 4. **Partitioned tables** (Postgres can't build concurrently on the parent). They aren't
    managed today. When they are, the build has to be split per partition followed by
    `ALTER INDEX … ATTACH PARTITION`.
+
+## 11. Phase 1 as implemented
+
+Decisions taken, and differences from the plan above:
+
+- **Directive spelling and timeout default** (open questions 1 and 3): `-- ecliptra:txmode none`,
+  and `migrations.concurrent_lock_timeout` unset waits as long as it takes (`"1h"` and similar
+  values are accepted; durations gained the `h` unit).
+- **Stricter allow-list.** `CREATE INDEX CONCURRENTLY` must name the index and schema-qualify
+  the table, and may not use `IF NOT EXISTS`; `DROP INDEX CONCURRENTLY` must schema-qualify
+  the index. That way the index ecliptra looks up when resuming is the one the statement
+  builds, whatever the `search_path`, and an index that existed before is never mistaken for
+  one the migration built.
+- **Indexes on managed tables only.** The expected definitions come from the dev replay, which
+  sees only the managed schemas, so a file touching another table is refused before it runs.
+- **Validation runs in the CLI when the directory is loaded** (`migrate status`, `apply`,
+  `new`, `squash`) and again in the driver under the lock, rather than inside
+  `plan_migrations`, because it needs the dialect.
+- **L008** is skipped for a concurrent drop and rebuild of the same name, rather than kept at
+  `medium`: findings have no per-instance severity. `analysis.md` explains that the index is
+  missing during the rebuild.
+- **The progress row stores the statements**, so that `migrate resolve` knows what the
+  migration built even when the file has since changed or disappeared.
+- **`migrate resolve` drops** indexes built by completed statements and an invalid index left by
+  the interrupted one. A valid index from the interrupted statement is left in place and
+  reported, because nothing proves the migration built it.
+- **Not done:** rejecting `CONCURRENTLY` in desired-schema files. It is harmless there: a file
+  holding only that statement loads normally, and in a larger file Postgres rejects it with its
+  own error. Also not done: the declarative-apply deadlock test, which belongs to phase 3.

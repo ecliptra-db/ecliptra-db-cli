@@ -33,6 +33,7 @@ ecliptra migrate new backfill --empty     # empty file for hand-written SQL
 ecliptra migrate status                   # applied / pending / squashed, per file
 ecliptra migrate apply [--dry-run] [-y] [--to 7] [--format text|sql|json] [--analysis warn|fail|off]
 ecliptra migrate squash [--to 7] [--name baseline] [--keep-files] [--force]
+ecliptra migrate resolve 7 --rolled-back  # abandon a partly applied txmode none migration
 ```
 
 **`new`** replays the existing migrations in a temporary database, diffs the result against
@@ -49,6 +50,62 @@ stops them (exit code 3).
 **`apply`** runs pending migrations under the ecliptra advisory lock. Each migration and its
 history row are committed together, so a failing migration leaves nothing behind. The plan
 is recomputed under the lock and must match the one printed for confirmation.
+
+## Building indexes concurrently
+
+`CREATE INDEX CONCURRENTLY` doesn't block writes, but it can't run in a transaction. To ship
+it as a migration, put it in a file of its own that starts with this comment:
+
+```sql
+-- ecliptra:txmode none
+
+SET maintenance_work_mem = '1GB';
+CREATE UNIQUE INDEX CONCURRENTLY users_email_key ON public.users (lower(email));
+CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders (created_at);
+```
+
+Each statement then runs on its own. The comment must come before the first statement; a
+misspelled `-- ecliptra:` comment is an error.
+
+**What such a file may contain.** Only statements ecliptra can resume and check:
+
+- `CREATE [UNIQUE] INDEX CONCURRENTLY <name> ON <schema>.<table> …`, with a name and a
+  schema-qualified table, on a table in the managed schemas, and without `IF NOT EXISTS`;
+- `DROP INDEX CONCURRENTLY [IF EXISTS] <schema>.<name>`, one index per statement;
+- `SET` of `maintenance_work_mem`, `max_parallel_maintenance_workers`, `statement_timeout`
+  or `lock_timeout`. They last until the end of the file.
+
+Anything else in that file, or `CONCURRENTLY` in a regular migration, is rejected when the
+directory is read: `migrate status`, `migrate apply --dry-run` and `migrate apply` fail before
+anything runs.
+
+**What you can rely on.** Without a transaction, ecliptra keeps these guarantees instead:
+
+| | |
+|---|---|
+| Recorded only when done | The history row is written only after every statement succeeded **and** the live indexes match what the file produces in the dev database, valid and with the same definition. |
+| No half-built indexes | When a build fails (a unique index on duplicate data, a lock timeout), the invalid index it leaves is dropped right away. |
+| Safe re-runs | Progress is kept in `migration_progress`. The next `migrate apply` resumes the file and checks the catalog before each statement, so nothing runs twice. An index that already exists with a different definition stops the run; ecliptra never drops what it didn't build. |
+| No edits halfway | A partly applied file that has changed since is refused. |
+| One run at a time | The ecliptra lock is held for the whole run, as for every migration. |
+
+A failed run stops at that file, and later migrations wait. `migrate status` shows it as
+`partial (1/2 statements, last error: …)` and `migrate apply --dry-run` shows where it will
+resume. Fix the cause (for example the duplicate rows) and run `migrate apply` again.
+
+If the file itself is wrong, roll it back first:
+
+```sh
+ecliptra migrate resolve 7 --rolled-back
+```
+
+This drops the indexes the file already built, forgets its progress, and lets the corrected
+file run from the start. Indexes it dropped are not restored.
+
+**Waiting for locks.** A concurrent build waits for transactions that started before it. It
+doesn't block reads or writes meanwhile, so by default it waits as long as it takes. Set
+`migrations.concurrent_lock_timeout` (for example `"1h"`) to give up instead; the run then
+fails cleanly and can be retried.
 
 ## Squashing into a baseline
 
@@ -90,10 +147,14 @@ The snapshot covers the managed `schemas` only.
 
 The database version is the highest non-superseded `version`.
 
+`ecliptra.migration_progress` has one row while a `txmode none` migration is partly applied:
+its version, checksum, statements, how many completed, and the last error. The row is
+replaced by the history row once the migration is verified.
+
 ## Limitations
 
-- Each migration runs in one transaction, so statements that can't run in a transaction
-  (`CREATE INDEX CONCURRENTLY`, `VACUUM`) aren't supported in migration files yet.
+- Apart from concurrent index statements in `txmode none` files, statements that can't run
+  in a transaction (`VACUUM`, `REINDEX CONCURRENTLY`) aren't supported in migration files.
 - No down migrations. Roll forward with a new migration.
 - Out-of-order migrations (a new file with a version below the database version) are
   rejected.

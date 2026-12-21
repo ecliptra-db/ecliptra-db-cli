@@ -51,7 +51,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Starts postgres:<version>-alpine via testcontainers (Docker is available on the runner).
-      - run: cargo test --workspace --locked --test integration --test migrations
+      - run: cargo test --workspace --locked --test integration --test migrations --test concurrent
         env:
           ECLIPTRA_TEST_PG_VERSION: ${{ matrix.postgres }}-alpine
 

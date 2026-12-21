@@ -3,11 +3,13 @@
 use crate::analysis::{self, AnalysisArgs, Input};
 use crate::config::{Config, VersionFormat};
 use crate::migrate_analysis::{self, MigrationAnalysis};
-use crate::{confirm, output, PlanFormat, EXIT_ANALYSIS};
+use crate::{ask, confirm, output, PlanFormat, EXIT_ANALYSIS};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use ecliptra_core::migrate::{self, MigrationKind, MigrationStep};
-use ecliptra_core::{build_plan, Driver, MigrateOptions, MigrationDir, MigrationFile, SqlSource};
+use ecliptra_core::{
+    build_plan, Dialect, Driver, MigrateOptions, MigrationDir, MigrationFile, SqlSource, TxMode,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +57,18 @@ pub enum MigrateCommand {
         allow_destructive: bool,
         #[command(flatten)]
         analysis: AnalysisArgs,
+    },
+    /// Abandon a partly applied `-- ecliptra:txmode none` migration: drop the indexes it
+    /// built and forget its progress, so that it (or a corrected file) runs from the start
+    Resolve {
+        /// Version of the partly applied migration
+        version: u64,
+        /// Roll it back (currently the only way to resolve one)
+        #[arg(long, required = true)]
+        rolled_back: bool,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Combine all migrations up to a version into one baseline (B<version>__<name>.sql)
     Squash {
@@ -104,14 +118,22 @@ pub async fn run(cmd: MigrateCommand, driver: &dyn Driver, cfg: &Config) -> Resu
             };
             apply(driver, cfg, opts, &analysis).await
         }
+        MigrateCommand::Resolve { version, rolled_back: _, yes } => resolve(driver, cfg, version, yes).await,
         MigrateCommand::Squash { to, name, keep_files, force } => {
             squash(driver, cfg, to, &name, keep_files, force).await
         }
     }
 }
 
-/// Reads `*.sql` files from the migrations directory (missing directory = no migrations).
-pub fn load_dir(path: &Path) -> Result<MigrationDir> {
+/// Reads `*.sql` files from the migrations directory (missing directory = no migrations) and
+/// checks their statements against their txmode, so that nothing runs when a file is invalid.
+pub fn load_dir(path: &Path, dialect: &dyn Dialect) -> Result<MigrationDir> {
+    let dir = read_dir(path)?;
+    migrate::validate(&dir, dialect)?;
+    Ok(dir)
+}
+
+fn read_dir(path: &Path) -> Result<MigrationDir> {
     let mut files = Vec::new();
     if path.exists() {
         for entry in std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))? {
@@ -127,7 +149,7 @@ pub fn load_dir(path: &Path) -> Result<MigrationDir> {
 }
 
 fn sources(files: &[&MigrationFile]) -> Vec<SqlSource> {
-    files.iter().map(|f| SqlSource { name: f.file_name.clone(), sql: f.sql.clone() }).collect()
+    files.iter().map(|f| SqlSource::from(*f)).collect()
 }
 
 fn sanitize(name: &str) -> Result<String> {
@@ -189,7 +211,7 @@ async fn new(
     allow_destructive: bool,
 ) -> Result<ExitCode> {
     let name = sanitize(name)?;
-    let dir = load_dir(&cfg.migrations_dir)?;
+    let dir = load_dir(&cfg.migrations_dir, driver.dialect())?;
     let version = next_version(&dir, cfg.version_format)?;
     let file_name = MigrationFile::file_name_for(MigrationKind::Versioned, version, &name, width(&dir));
     let mut content = format!("-- ecliptra migration {version}: {name}\n");
@@ -212,7 +234,13 @@ async fn new(
             args,
             cfg.analysis_mode,
             allow_destructive,
-            Input { dialect: driver.dialect(), current: &migrated, desired: &desired, plan: &plan },
+            Input {
+                dialect: driver.dialect(),
+                current: &migrated,
+                desired: &desired,
+                plan: &plan,
+                concurrent_indexes: Default::default(),
+            },
         );
         if let Some(a) = outcome.as_ref().filter(|a| a.failed()) {
             output::print_findings_titled(a, "Analysis", false);
@@ -262,9 +290,10 @@ async fn new(
 }
 
 async fn status(driver: &dyn Driver, cfg: &Config, format: StatusFormat) -> Result<ExitCode> {
-    let dir = load_dir(&cfg.migrations_dir)?;
+    let dir = load_dir(&cfg.migrations_dir, driver.dialect())?;
     let history = driver.migration_history().await?;
-    let entries = migrate::status(&dir, &history);
+    let progress = driver.migration_progress().await?;
+    let entries = migrate::status(&dir, &history, &progress);
     let current = history.iter().map(|h| h.version).max().unwrap_or(0);
     match format {
         StatusFormat::Json => println!(
@@ -301,9 +330,10 @@ struct ApplyArgs {
 
 async fn apply(driver: &dyn Driver, cfg: &Config, opts: ApplyArgs, args: &AnalysisArgs) -> Result<ExitCode> {
     let ApplyArgs { dry_run, yes, to, verify_baselines, format, allow_destructive } = opts;
-    let dir = load_dir(&cfg.migrations_dir)?;
+    let dir = load_dir(&cfg.migrations_dir, driver.dialect())?;
     let history = driver.migration_history().await?;
-    let plan = migrate::plan_migrations(&dir, &history, to)?;
+    let progress = driver.migration_progress().await?;
+    let plan = migrate::plan_migrations(&dir, &history, &progress, to)?;
     let analysis =
         migrate_analysis::analyze_pending(driver, cfg, args, allow_destructive, &dir, &plan).await?;
     print_plan(&plan, format, analysis.as_ref());
@@ -324,6 +354,7 @@ async fn apply(driver: &dyn Driver, cfg: &Config, opts: ApplyArgs, args: &Analys
         expected_fingerprint: Some(plan.fingerprint()),
         verify_baselines,
         lock_timeout: cfg.lock_timeout,
+        concurrent_lock_timeout: cfg.concurrent_lock_timeout,
         applied_by: format!("ecliptra-cli/{}", env!("CARGO_PKG_VERSION")),
     };
     let report = driver.migrate(&dir, &opts).await?;
@@ -346,6 +377,7 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat, analysis: Optio
                 "fingerprint": plan.fingerprint(),
                 "current_version": plan.current_version,
                 "target_version": plan.target_version,
+                "resume": plan.resume,
                 "steps": plan.steps,
                 "analysis": analysis.map(MigrationAnalysis::to_json),
             }))
@@ -375,7 +407,19 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat, analysis: Optio
             );
             for step in &plan.steps {
                 match step {
-                    MigrationStep::Execute { file } => println!("  + execute {file}"),
+                    MigrationStep::Execute { file } => {
+                        let resume = plan.resume.filter(|r| r.version == file.version);
+                        let note = match (file.tx_mode, resume) {
+                            (TxMode::None, Some(r)) => format!(
+                                "  (no transaction, resumes at statement {}/{})",
+                                r.statements_done + 1,
+                                r.statements_total
+                            ),
+                            (TxMode::None, None) => "  (no transaction, statement by statement)".into(),
+                            (TxMode::File, _) => String::new(),
+                        };
+                        println!("  + execute {file}{note}")
+                    }
                     MigrationStep::Rebase { file, .. } => {
                         println!("  ~ rebase onto {file} (verify schema, record without executing)")
                     }
@@ -389,6 +433,62 @@ fn print_plan(plan: &migrate::MigrationPlan, format: PlanFormat, analysis: Optio
     }
 }
 
+async fn resolve(driver: &dyn Driver, cfg: &Config, version: u64, yes: bool) -> Result<ExitCode> {
+    let progress = driver.migration_progress().await?;
+    let Some(p) = progress.iter().find(|p| p.version == version) else {
+        bail!("migration {version} isn't partly applied; nothing to resolve");
+    };
+    println!(
+        "Migration {version} ({}) is partly applied: {}/{} statement(s) done.",
+        p.name,
+        p.statements_done,
+        p.statements.len()
+    );
+    if let Some(e) = &p.last_error {
+        println!("Last error: {}", e.lines().next().unwrap_or_default());
+    }
+    println!();
+    for (i, sql) in p.statements.iter().enumerate() {
+        let state = match i.cmp(&p.statements_done) {
+            std::cmp::Ordering::Less => "done",
+            std::cmp::Ordering::Equal => "interrupted",
+            std::cmp::Ordering::Greater => "not run",
+        };
+        println!("  {:>2}. [{state}] {sql}", i + 1);
+    }
+    println!(
+        "\nRolling it back drops the indexes the done statements built (and an invalid index the \
+         interrupted one left), then forgets its progress so the file runs from the start next time. \
+         Indexes it dropped are not restored.\n"
+    );
+    if !yes && !ask("Roll it back?")? {
+        eprintln!("aborted");
+        return Ok(ExitCode::FAILURE);
+    }
+    let opts = MigrateOptions {
+        schemas: cfg.schemas.clone(),
+        lock_timeout: cfg.lock_timeout,
+        concurrent_lock_timeout: cfg.concurrent_lock_timeout,
+        applied_by: format!("ecliptra-cli/{}", env!("CARGO_PKG_VERSION")),
+        ..Default::default()
+    };
+    let report = driver.resolve_rolled_back(version, &opts).await?;
+    for i in &report.dropped {
+        println!("dropped index {i}");
+    }
+    for i in &report.left_in_place {
+        println!(
+            "{} left index {i} in place: it is valid and may have been built by the interrupted statement; drop it by hand if it was",
+            output::warn_label()
+        );
+    }
+    for i in &report.not_restored {
+        println!("{} index {i} was dropped by the migration and is not restored", output::warn_label());
+    }
+    eprintln!("{} migration {version} rolled back; it will run from the start", output::ok_label());
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn squash(
     driver: &dyn Driver,
     cfg: &Config,
@@ -398,7 +498,7 @@ async fn squash(
     force: bool,
 ) -> Result<ExitCode> {
     let name = sanitize(name)?;
-    let dir = load_dir(&cfg.migrations_dir)?;
+    let dir = load_dir(&cfg.migrations_dir, driver.dialect())?;
     let to = match to {
         Some(v) => v,
         None => dir.versioned().map(|f| f.version).max().context("no versioned migrations to squash")?,

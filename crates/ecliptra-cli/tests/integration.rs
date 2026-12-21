@@ -413,7 +413,7 @@ fn apply_rejects_a_stale_plan(server: &Server) -> Result<(), Failed> {
     let rt = tokio::runtime::Runtime::new()?;
     let driver = PostgresDriver::new(&p.url, None)?;
     let schemas = vec!["public".to_string()];
-    let sources = [SqlSource { name: "inline".into(), sql: "CREATE TABLE t (id int, v text);".into() }];
+    let sources = [SqlSource::new("inline", "CREATE TABLE t (id int, v text);")];
     let (desired, reviewed) = rt.block_on(async {
         let desired = driver.load_desired(&sources, &schemas).await?;
         let reviewed = driver.plan(&desired, &schemas).await?;
