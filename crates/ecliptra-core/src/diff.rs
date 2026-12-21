@@ -183,6 +183,9 @@ impl Change {
                 format!("drop constraint {} on {table}", constraint.name)
             }
             Change::CreateIndex { table, index } => format!("create index {} on {table}", index.name),
+            Change::DropIndex { table, index } if !index.valid => {
+                format!("drop invalid index {} on {table}", index.name)
+            }
             Change::DropIndex { table, index } => format!("drop index {} on {table}", index.name),
         }
     }
@@ -350,7 +353,8 @@ impl Differ {
         for name in union_keys(&cur.indexes, &des.indexes) {
             let c = cur.indexes.get(name);
             let d = des.indexes.get(name);
-            let changed = c.zip(d).is_some_and(|(c, d)| c.definition != d.definition);
+            // An invalid index is rebuilt even when its definition matches.
+            let changed = c.zip(d).is_some_and(|(c, d)| c.definition != d.definition || !c.valid);
             if let Some(c) = c.filter(|_| d.is_none() || changed) {
                 self.drop_indexes.push(Change::DropIndex { table: tn.clone(), index: c.clone() });
             }
@@ -492,16 +496,38 @@ mod tests {
         );
         t.indexes.insert(
             "posts_user_id_idx".into(),
-            Index {
-                name: "posts_user_id_idx".into(),
-                definition: "CREATE INDEX posts_user_id_idx ON public.posts USING btree (user_id)".into(),
-            },
+            Index::new(
+                "posts_user_id_idx",
+                "CREATE INDEX posts_user_id_idx ON public.posts USING btree (user_id)",
+            ),
         );
         t
     }
 
     fn kinds(changes: &[Change]) -> Vec<String> {
         changes.iter().map(Change::describe).collect()
+    }
+
+    #[test]
+    fn invalid_indexes_are_rebuilt_or_dropped() {
+        let desired = db(vec![users(), posts()], vec![]);
+        let mut current = desired.clone();
+        let posts = current.schemas.get_mut("public").unwrap().tables.get_mut("posts").unwrap();
+        posts.indexes.get_mut("posts_user_id_idx").unwrap().valid = false;
+        assert_eq!(
+            kinds(&diff(&current, &desired).unwrap()),
+            [
+                "drop invalid index posts_user_id_idx on public.posts",
+                "create index posts_user_id_idx on public.posts"
+            ]
+        );
+
+        let mut desired_without = desired.clone();
+        desired_without.schemas.get_mut("public").unwrap().tables.get_mut("posts").unwrap().indexes.clear();
+        assert_eq!(
+            kinds(&diff(&current, &desired_without).unwrap()),
+            ["drop invalid index posts_user_id_idx on public.posts"]
+        );
     }
 
     #[test]

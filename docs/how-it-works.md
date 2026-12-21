@@ -62,6 +62,8 @@ Other things to know:
   an `ACCESS EXCLUSIVE` lock. Indexes are built with plain `CREATE INDEX`, not
   `CONCURRENTLY`. The [plan analysis](analysis.md) flags these on existing tables and shows
   the online alternative to run by hand first.
+- Invalid indexes (left by a failed or still running `CREATE INDEX CONCURRENTLY`) are never
+  in sync: the plan rebuilds them and the analysis reports [L009](analysis.md#l009-invalid-index).
 - A new enum value can't be used as a default in the same apply (a Postgres restriction).
   Apply it in two steps.
 - `sslmode=verify-ca` behaves like `verify-full` (the hostname is checked too).

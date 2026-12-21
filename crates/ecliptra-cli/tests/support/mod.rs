@@ -155,6 +155,11 @@ impl Project {
         exec(&self.url, sql);
     }
 
+    /// Like [`Project::exec`], for SQL that is expected to fail.
+    pub fn try_exec(&self, sql: &str) -> Result<(), tokio_postgres::Error> {
+        try_exec(&self.url, sql)
+    }
+
     pub fn query_strings(&self, sql: &str) -> Vec<String> {
         query_strings(&self.url, sql)
     }

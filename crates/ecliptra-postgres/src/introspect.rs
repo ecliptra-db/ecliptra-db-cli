@@ -149,7 +149,7 @@ pub async fn introspect<C: GenericClient>(tx: &C, schemas: &[String]) -> Result<
 
     // Indexes not backing a constraint.
     let sql = format!(
-        "SELECT n.nspname, c.relname, i.relname, pg_get_indexdef(ix.indexrelid)
+        "SELECT n.nspname, c.relname, i.relname, pg_get_indexdef(ix.indexrelid), ix.indisvalid
          FROM pg_index ix
          JOIN pg_class i ON i.oid = ix.indexrelid
          JOIN pg_class c ON c.oid = ix.indrelid
@@ -164,7 +164,10 @@ pub async fn introspect<C: GenericClient>(tx: &C, schemas: &[String]) -> Result<
             continue;
         };
         let name: String = row.get(2);
-        table.indexes.insert(name.clone(), Index { name, definition: row.get(3) });
+        let mut index = Index::new(name.clone(), row.get::<_, String>(3));
+        // A failed or still running CREATE INDEX CONCURRENTLY leaves an invalid index behind.
+        index.valid = row.get(4);
+        table.indexes.insert(name, index);
     }
 
     // Everything else living in the managed schemas is reported, not managed.

@@ -60,6 +60,7 @@ fn tests(server: Option<Arc<Server>>) -> Vec<Trial> {
         ("alter_existing_objects", alter_existing_objects),
         ("destructive_changes_require_opt_in", destructive_changes_require_opt_in),
         ("check_detects_drift", check_detects_drift),
+        ("invalid_indexes_are_drift_and_get_rebuilt", invalid_indexes_are_drift_and_get_rebuilt),
         ("invalid_desired_sql_reports_the_file", invalid_desired_sql_reports_the_file),
         ("unsupported_changes_are_rejected", unsupported_changes_are_rejected),
         ("non_interactive_apply_requires_yes", non_interactive_apply_requires_yes),
@@ -296,6 +297,42 @@ fn check_detects_drift(server: &Server) -> Result<(), Failed> {
         .code(2)
         .stdout(predicate::str::contains("drop column public.users.hotfix"))
         .stdout(predicate::str::contains("create index orders_user_id_idx"));
+    Ok(())
+}
+
+/// A failed CREATE INDEX CONCURRENTLY leaves an invalid index with the desired definition.
+/// It must not count as in sync.
+fn invalid_indexes_are_drift_and_get_rebuilt(server: &Server) -> Result<(), Failed> {
+    let p = Project::new(server);
+    p.schema(
+        "CREATE TABLE accounts (id int PRIMARY KEY, email text);
+         CREATE UNIQUE INDEX accounts_email_idx ON accounts (email);",
+    );
+    p.cmd().args(["apply", "--yes"]).assert().success();
+
+    p.exec("DROP INDEX accounts_email_idx; INSERT INTO accounts VALUES (1, 'a@x'), (2, 'a@x')");
+    let failed = p.try_exec("CREATE UNIQUE INDEX CONCURRENTLY accounts_email_idx ON public.accounts (email)");
+    ensure(failed.is_err(), "the concurrent unique build should fail on duplicates")?;
+    let valid = || {
+        p.query_strings(
+            "SELECT indisvalid::text FROM pg_index WHERE indexrelid = 'public.accounts_email_idx'::regclass",
+        )
+    };
+    ensure(valid() == ["false"], format!("expected an invalid index, got {:?}", valid()))?;
+
+    p.cmd()
+        .arg("check")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("drop invalid index accounts_email_idx on public.accounts"))
+        .stdout(predicate::str::contains("create index accounts_email_idx on public.accounts"))
+        .stdout(predicate::str::contains("L009 invalid-index"))
+        .stdout(predicate::str::contains("L008").not());
+
+    p.exec("DELETE FROM accounts WHERE id = 2");
+    p.cmd().args(["apply", "--yes"]).assert().success();
+    ensure(valid() == ["true"], format!("expected a valid index after apply, got {:?}", valid()))?;
+    p.cmd().arg("check").assert().success();
     Ok(())
 }
 
