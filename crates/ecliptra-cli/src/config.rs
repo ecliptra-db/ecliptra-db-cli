@@ -72,6 +72,7 @@ impl AnalysisMode {
 pub struct MigrationsSection {
     pub dir: Option<String>,
     pub version_format: Option<VersionFormat>,
+    pub concurrent_lock_timeout: Option<String>,
 }
 
 /// How `migrate new` numbers new files.
@@ -131,6 +132,8 @@ pub struct Config {
     pub history_schema: String,
     pub migrations_dir: PathBuf,
     pub version_format: VersionFormat,
+    /// Lock wait limit for `txmode none` migrations; `None` waits as long as it takes.
+    pub concurrent_lock_timeout: Option<Duration>,
     pub analysis_mode: AnalysisMode,
     pub fail_on: Severity,
     /// Rule overrides and ignores. `allow_destructive` is set per command.
@@ -211,6 +214,11 @@ impl Config {
             history_schema,
             migrations_dir: base_dir.join(file.migrations.dir.unwrap_or_else(|| "migrations".into())),
             version_format: file.migrations.version_format.unwrap_or_default(),
+            concurrent_lock_timeout: match file.migrations.concurrent_lock_timeout.as_deref() {
+                None => None,
+                Some(s) => Some(parse_duration(s).context("migrations.concurrent_lock_timeout")?)
+                    .filter(|d| !d.is_zero()),
+            },
             analysis_mode,
             fail_on,
             analysis,
@@ -297,7 +305,7 @@ pub fn interpolate(s: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Parses `250ms`, `10s`, `2m`.
+/// Parses `250ms`, `10s`, `2m`, `1h`.
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -307,7 +315,8 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
         "ms" => Duration::from_millis(n),
         "s" | "" => Duration::from_secs(n),
         "m" => Duration::from_secs(n * 60),
-        _ => bail!("invalid duration unit in {s:?} (use ms, s or m)"),
+        "h" => Duration::from_secs(n * 3600),
+        _ => bail!("invalid duration unit in {s:?} (use ms, s, m or h)"),
     })
 }
 
@@ -369,7 +378,8 @@ mod tests {
         assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
         assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
-        assert!(parse_duration("2h").is_err());
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert!(parse_duration("2d").is_err());
     }
 
     #[test]
@@ -386,6 +396,7 @@ mod tests {
             [migrations]
             dir = "db/migrations"
             version_format = "timestamp"
+            concurrent_lock_timeout = "1h"
             "#,
         )
         .unwrap();
@@ -402,6 +413,7 @@ mod tests {
         assert_eq!(cfg.lock_timeout, Duration::from_secs(3));
         assert_eq!(cfg.migrations_dir, PathBuf::from("conf/db/migrations"));
         assert_eq!(cfg.version_format, VersionFormat::Timestamp);
+        assert_eq!(cfg.concurrent_lock_timeout, Some(Duration::from_secs(3600)));
     }
 
     fn analysis_config(toml_text: &str) -> Result<Config> {

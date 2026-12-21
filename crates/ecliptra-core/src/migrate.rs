@@ -12,8 +12,13 @@
 //!       rebased onto it (the baseline is recorded and older rows are marked superseded),
 //!       after verifying that the live schema matches the baseline.
 //!
+//! A file may start with directives in its leading comment block, such as
+//! `-- ecliptra:txmode none`, which runs each statement on its own instead of the whole file
+//! in one transaction (see [`TxMode`] and [`validate`]).
+//!
 //! Planning is pure (no I/O) so it can be unit tested and reused by any driver.
 
+use crate::driver::{Dialect, StatementKind};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +56,67 @@ impl MigrationKind {
     }
 }
 
+/// How a migration file is run, set with `-- ecliptra:txmode <mode>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxMode {
+    /// The whole file and its history row commit together (the default).
+    #[default]
+    File,
+    /// Each statement runs on its own, outside a transaction. Needed for
+    /// `CREATE INDEX CONCURRENTLY`. Such a file may only contain statements the driver can
+    /// resume and verify (see [`validate`]).
+    None,
+}
+
+impl TxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TxMode::File => "file",
+            TxMode::None => "none",
+        }
+    }
+}
+
+/// Reads the `-- ecliptra:<name> <value>` directives of the leading comment block, which ends
+/// at the first line that is neither blank nor a `--` comment. Unknown directives and values
+/// are errors, so a typo can't silently change how a file runs.
+fn parse_directives(file_name: &str, sql: &str) -> Result<TxMode> {
+    let mut tx_mode = None;
+    for line in sql.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(comment) = line.strip_prefix("--") else { break };
+        let Some(directive) = comment.trim().strip_prefix("ecliptra:") else { continue };
+        let err = |msg: String| Error::Migration(format!("{file_name}: {msg}"));
+        let mut words = directive.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("txmode"), Some(value), None) => {
+                let mode = match value {
+                    "file" => TxMode::File,
+                    "none" => TxMode::None,
+                    _ => return Err(err(format!("unknown txmode {value:?}; expected `file` or `none`"))),
+                };
+                if tx_mode.replace(mode).is_some() {
+                    return Err(err("txmode is set twice".into()));
+                }
+            }
+            (Some("txmode"), ..) => {
+                return Err(err("expected `-- ecliptra:txmode file` or `-- ecliptra:txmode none`".into()))
+            }
+            _ => {
+                return Err(err(format!(
+                    "unknown directive `-- ecliptra:{}`; the only directive is `-- ecliptra:txmode none`",
+                    directive.trim()
+                )))
+            }
+        }
+    }
+    Ok(tx_mode.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MigrationFile {
     pub version: u64,
@@ -61,6 +127,7 @@ pub struct MigrationFile {
     #[serde(skip)]
     pub sql: String,
     pub checksum: String,
+    pub tx_mode: TxMode,
 }
 
 impl MigrationFile {
@@ -87,6 +154,12 @@ impl MigrationFile {
                 "{file_name}: version 0 is reserved for an empty database"
             )));
         }
+        let tx_mode = parse_directives(file_name, &sql)?;
+        if kind == MigrationKind::Baseline && tx_mode == TxMode::None {
+            return Err(Error::Migration(format!(
+                "{file_name}: baselines always run in a transaction; remove `-- ecliptra:txmode none`"
+            )));
+        }
         Ok(Self {
             version,
             name: name.to_string(),
@@ -94,6 +167,7 @@ impl MigrationFile {
             file_name: file_name.to_string(),
             checksum: checksum(&sql),
             sql,
+            tx_mode,
         })
     }
 
@@ -163,6 +237,88 @@ impl MigrationDir {
     }
 }
 
+/// Checks every file's statements against its [`TxMode`], before anything runs:
+///
+/// * a `txmode none` file may only contain statements that are safe to run, resume and verify
+///   one by one: named `CREATE INDEX CONCURRENTLY` on a schema-qualified table,
+///   `DROP INDEX CONCURRENTLY` of a schema-qualified index, and a few session settings;
+/// * any other file may not contain statements that can't run in a transaction.
+pub fn validate(dir: &MigrationDir, dialect: &dyn Dialect) -> Result<()> {
+    for file in &dir.files {
+        validate_file(file, dialect)?;
+    }
+    Ok(())
+}
+
+pub fn validate_file(file: &MigrationFile, dialect: &dyn Dialect) -> Result<()> {
+    let statements = dialect.split_statements(&file.sql);
+    let err = |sql: &str, msg: &str| {
+        Error::Migration(format!("{}: {msg}\n  statement: {}", file.file_name, abbreviate(sql)))
+    };
+    for stmt in &statements {
+        match (file.tx_mode, &stmt.kind) {
+            (TxMode::None, StatementKind::CreateIndexConcurrently { .. })
+            | (TxMode::None, StatementKind::DropIndexConcurrently { .. })
+            | (TxMode::None, StatementKind::SessionSetting { .. }) => {}
+            (TxMode::None, StatementKind::Unsupported { reason }) => return Err(err(&stmt.sql, reason)),
+            (TxMode::None, StatementKind::Other { .. }) => {
+                return Err(err(
+                    &stmt.sql,
+                    "a `-- ecliptra:txmode none` migration may only contain CREATE INDEX CONCURRENTLY, \
+                     DROP INDEX CONCURRENTLY and SET of maintenance_work_mem, max_parallel_maintenance_workers, \
+                     statement_timeout or lock_timeout; move this statement to a regular migration",
+                ))
+            }
+            (TxMode::File, StatementKind::Other { transactional: true }) => {}
+            (TxMode::File, StatementKind::SessionSetting { .. }) => {}
+            (TxMode::File, StatementKind::Other { transactional: false })
+            | (TxMode::File, StatementKind::Unsupported { .. })
+            | (TxMode::File, StatementKind::CreateIndexConcurrently { .. })
+            | (TxMode::File, StatementKind::DropIndexConcurrently { .. }) => {
+                let hint = if file.kind == MigrationKind::Baseline {
+                    "baselines run in a transaction, which this statement can't run in"
+                } else {
+                    "this statement can't run in a transaction; move it to its own migration that \
+                     starts with `-- ecliptra:txmode none`"
+                };
+                return Err(err(&stmt.sql, hint));
+            }
+        }
+    }
+    if file.tx_mode == TxMode::None
+        && !statements.iter().any(|s| !matches!(s.kind, StatementKind::SessionSetting { .. }))
+    {
+        return Err(Error::Migration(format!(
+            "{}: a `-- ecliptra:txmode none` migration needs at least one index statement",
+            file.file_name
+        )));
+    }
+    Ok(())
+}
+
+fn abbreviate(sql: &str) -> String {
+    let one_line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > 100 {
+        format!("{}…", one_line.chars().take(100).collect::<String>())
+    } else {
+        one_line
+    }
+}
+
+/// A `txmode none` migration that started but hasn't finished: some of its statements ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MigrationProgress {
+    pub version: u64,
+    pub name: String,
+    /// Checksum of the file when it started. A changed file can't be resumed.
+    pub checksum: String,
+    /// The statements as they were when the migration started, in order.
+    pub statements: Vec<String>,
+    /// Statements known to have completed. The next one may have partly run.
+    pub statements_done: usize,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Execution {
@@ -218,6 +374,15 @@ pub struct MigrationPlan {
     pub current_version: u64,
     pub target_version: u64,
     pub steps: Vec<MigrationStep>,
+    /// The first step continues a partly applied `txmode none` migration.
+    pub resume: Option<Resume>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Resume {
+    pub version: u64,
+    pub statements_done: usize,
+    pub statements_total: usize,
 }
 
 impl MigrationPlan {
@@ -236,15 +401,23 @@ impl MigrationPlan {
             };
             h.update(format!("{tag}:{}:{}:{}\n", f.kind.as_str(), f.version, f.checksum));
         }
+        // Only plans that resume hash this, so existing fingerprints stay the same.
+        if let Some(r) = &self.resume {
+            h.update(format!("p:{}:{}\n", r.version, r.statements_done));
+        }
         hex::encode(h.finalize())[..16].to_string()
     }
 }
 
 /// Computes what `migrate apply` must do to bring a database with `history` to `target`
 /// (default: the latest version in `dir`).
+///
+/// `progress` lists partly applied `txmode none` migrations. One may exist at most, and it
+/// must be the next migration to run, with its file unchanged; it is then resumed first.
 pub fn plan_migrations(
     dir: &MigrationDir,
     history: &[AppliedMigration],
+    progress: &[MigrationProgress],
     target: Option<u64>,
 ) -> Result<MigrationPlan> {
     let current = history.iter().map(|h| h.version).max().unwrap_or(0);
@@ -338,7 +511,57 @@ pub fn plan_migrations(
         }
     }
 
-    Ok(MigrationPlan { current_version: current, target_version: target, steps })
+    let resume = match progress {
+        [] => None,
+        [p] => {
+            let file = dir.find(p.version, MigrationKind::Versioned).ok_or_else(|| {
+                Error::Migration(format!(
+                    "migration {} ({}) was partly applied ({}/{} statements) and is missing from the \
+                     migrations directory; restore it, or run `ecliptra migrate resolve {} --rolled-back`",
+                    p.version,
+                    p.name,
+                    p.statements_done,
+                    p.statements.len(),
+                    p.version
+                ))
+            })?;
+            if file.checksum != p.checksum {
+                return Err(Error::Migration(format!(
+                    "migration {file} was partly applied ({}/{} statements) and has changed since; restore \
+                     the original file to resume it, or run `ecliptra migrate resolve {} --rolled-back`",
+                    p.statements_done,
+                    p.statements.len(),
+                    p.version
+                )));
+            }
+            match steps.first() {
+                Some(MigrationStep::Execute { file: first }) if first.version == p.version => {}
+                _ if p.version > target => {}
+                _ => {
+                    return Err(Error::Migration(format!(
+                        "migration {file} was partly applied ({}/{} statements) but isn't the next one to \
+                         run; resolve it first with `ecliptra migrate resolve {} --rolled-back`",
+                        p.statements_done,
+                        p.statements.len(),
+                        p.version
+                    )))
+                }
+            }
+            (p.version <= target).then_some(Resume {
+                version: p.version,
+                statements_done: p.statements_done,
+                statements_total: p.statements.len(),
+            })
+        }
+        _ => {
+            return Err(Error::Migration(format!(
+                "{} migrations are partly applied; at most one can be",
+                progress.len()
+            )))
+        }
+    };
+
+    Ok(MigrationPlan { current_version: current, target_version: target, steps, resume })
 }
 
 fn dir_max_baseline(dir: &MigrationDir) -> u64 {
@@ -355,7 +578,11 @@ pub struct StatusEntry {
 }
 
 /// Merges the directory with the history for display.
-pub fn status(dir: &MigrationDir, history: &[AppliedMigration]) -> Vec<StatusEntry> {
+pub fn status(
+    dir: &MigrationDir,
+    history: &[AppliedMigration],
+    progress: &[MigrationProgress],
+) -> Vec<StatusEntry> {
     let current = history.iter().map(|h| h.version).max().unwrap_or(0);
     let covered = dir.baselines().map(|b| b.version).filter(|&v| v <= current).max().unwrap_or(0);
     let mut out: Vec<StatusEntry> = dir
@@ -363,6 +590,19 @@ pub fn status(dir: &MigrationDir, history: &[AppliedMigration]) -> Vec<StatusEnt
         .iter()
         .map(|f| {
             let applied = history.iter().find(|h| h.version == f.version && h.kind == f.kind);
+            let partial =
+                progress.iter().find(|p| p.version == f.version && f.kind == MigrationKind::Versioned);
+            if let Some(p) = partial {
+                let mut state = format!("partial ({}/{} statements", p.statements_done, p.statements.len());
+                if p.checksum != f.checksum {
+                    state.push_str(", file changed since");
+                }
+                if let Some(e) = &p.last_error {
+                    state.push_str(&format!(", last error: {}", e.lines().next().unwrap_or_default()));
+                }
+                state.push(')');
+                return StatusEntry { version: f.version, kind: f.kind, name: f.name.clone(), state };
+            }
             let state = match applied {
                 Some(h) if h.checksum != f.checksum => "checksum mismatch".to_string(),
                 Some(h) => h.execution.as_str().to_string(),
@@ -393,6 +633,165 @@ pub fn status(dir: &MigrationDir, history: &[AppliedMigration]) -> Vec<StatusEnt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::Statement;
+    use crate::model::QualifiedName;
+
+    /// Classifies by the first words: enough to test the rules around the dialect.
+    struct WordsDialect;
+
+    impl Dialect for WordsDialect {
+        fn render(&self, _: &crate::diff::Change) -> Vec<String> {
+            vec![]
+        }
+        fn render_database(&self, _: &crate::model::Database) -> String {
+            String::new()
+        }
+        fn split_statements(&self, sql: &str) -> Vec<Statement> {
+            let code: String =
+                sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+            code.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let kind = if s.starts_with("CREATE INDEX CONCURRENTLY i ON") {
+                        StatementKind::CreateIndexConcurrently {
+                            index: "i".into(),
+                            table: QualifiedName::new("public", "t"),
+                        }
+                    } else if s.starts_with("CREATE INDEX CONCURRENTLY") {
+                        StatementKind::Unsupported { reason: "name the index".into() }
+                    } else if s.starts_with("DROP INDEX CONCURRENTLY") {
+                        StatementKind::DropIndexConcurrently { index: QualifiedName::new("public", "i") }
+                    } else if s.starts_with("SET") {
+                        StatementKind::SessionSetting { name: "maintenance_work_mem".into() }
+                    } else if s.starts_with("VACUUM") {
+                        StatementKind::Other { transactional: false }
+                    } else {
+                        StatementKind::Other { transactional: true }
+                    };
+                    Statement { sql: s.into(), kind }
+                })
+                .collect::<Vec<_>>()
+        }
+    }
+
+    fn with_sql(name: &str, sql: &str) -> Result<MigrationFile> {
+        MigrationFile::parse(name, sql.to_string())
+    }
+
+    #[test]
+    fn directives_in_the_leading_comment_block() {
+        let f = with_sql("V1__a.sql", "-- ecliptra migration 1: a\n\n--   ecliptra:txmode none\nCREATE INDEX CONCURRENTLY i ON public.t (x);").unwrap();
+        assert_eq!(f.tx_mode, TxMode::None);
+        assert_eq!(
+            with_sql("V1__a.sql", "-- ecliptra:txmode file\r\nSELECT 1;").unwrap().tx_mode,
+            TxMode::File
+        );
+        // After the first statement it's an ordinary comment.
+        assert_eq!(
+            with_sql("V1__a.sql", "SELECT 1;\n-- ecliptra:txmode none").unwrap().tx_mode,
+            TxMode::File
+        );
+        // Generated headers are not directives.
+        assert_eq!(
+            with_sql("V1__a.sql", "-- ecliptra migration 4: x\nSELECT 1;").unwrap().tx_mode,
+            TxMode::File
+        );
+        for bad in [
+            "-- ecliptra:txmod none",
+            "-- ecliptra:txmode off",
+            "-- ecliptra:txmode",
+            "-- ecliptra:txmode none extra",
+            "-- ecliptra:txmode none\n-- ecliptra:txmode none",
+        ] {
+            assert!(with_sql("V1__a.sql", bad).is_err(), "{bad}");
+        }
+        assert!(with_sql(
+            "B1__a.sql",
+            "-- ecliptra:txmode none\nCREATE INDEX CONCURRENTLY i ON public.t (x);"
+        )
+        .is_err());
+        // The directive is part of the checksum.
+        assert_ne!(
+            with_sql("V1__a.sql", "-- ecliptra:txmode none\nX;").unwrap().checksum,
+            with_sql("V1__a.sql", "X;").unwrap().checksum
+        );
+    }
+
+    #[test]
+    fn statements_must_match_the_tx_mode() {
+        let check = |name: &str, sql: &str| validate_file(&with_sql(name, sql).unwrap(), &WordsDialect);
+        let none = "-- ecliptra:txmode none\n";
+        assert!(check("V1__a.sql", &format!("{none}SET maintenance_work_mem = '1GB'; CREATE INDEX CONCURRENTLY i ON public.t (x); DROP INDEX CONCURRENTLY public.i;")).is_ok());
+        let err = |name: &str, sql: &str| check(name, sql).unwrap_err().to_string();
+        assert!(err(
+            "V1__a.sql",
+            &format!("{none}CREATE INDEX CONCURRENTLY i ON public.t (x); ALTER TABLE t ADD c int;")
+        )
+        .contains("move this statement to a regular migration"));
+        assert!(err("V1__a.sql", &format!("{none}CREATE INDEX CONCURRENTLY ON public.t (x);"))
+            .contains("name the index"));
+        assert!(err("V1__a.sql", &format!("{none}SET maintenance_work_mem = '1GB';"))
+            .contains("at least one index statement"));
+        assert!(err("V1__a.sql", "CREATE TABLE t (x int); CREATE INDEX CONCURRENTLY i ON public.t (x);")
+            .contains("ecliptra:txmode none"));
+        assert!(err("V1__a.sql", "VACUUM t;").contains("can't run in a transaction"));
+        assert!(err("B1__a.sql", "DROP INDEX CONCURRENTLY public.i;").contains("baselines"));
+        assert!(check("V1__a.sql", "CREATE TABLE t (x int); SET search_path = public;").is_ok());
+    }
+
+    fn progress(file: &MigrationFile, done: usize) -> MigrationProgress {
+        MigrationProgress {
+            version: file.version,
+            name: file.name.clone(),
+            checksum: file.checksum.clone(),
+            statements: vec!["a".into(), "b".into(), "c".into()],
+            statements_done: done,
+            last_error: Some("boom\ndetail".into()),
+        }
+    }
+
+    #[test]
+    fn partly_applied_migrations_resume_first() {
+        let d = dir(&["V1__a.sql", "V2__b.sql", "V3__c.sql"]);
+        let history = [applied("V1__a.sql", Execution::Executed)];
+        let v2 = file("V2__b.sql");
+        let fresh = plan_migrations(&d, &history, &[], None).unwrap();
+        let plan = plan_migrations(&d, &history, &[progress(&v2, 1)], None).unwrap();
+        assert_eq!(summary(&plan), ["execute V2__b", "execute V3__c"]);
+        assert_eq!(plan.resume, Some(Resume { version: 2, statements_done: 1, statements_total: 3 }));
+        assert_ne!(plan.fingerprint(), fresh.fingerprint());
+        assert_ne!(
+            plan.fingerprint(),
+            plan_migrations(&d, &history, &[progress(&v2, 2)], None).unwrap().fingerprint()
+        );
+        // Not resuming keeps the fingerprint of earlier versions.
+        assert!(fresh.resume.is_none());
+
+        // Changed file.
+        let mut changed = progress(&v2, 1);
+        changed.checksum = "0".repeat(64);
+        let err = plan_migrations(&d, &history, &[changed], None).unwrap_err().to_string();
+        assert!(err.contains("has changed since") && err.contains("migrate resolve 2"), "{err}");
+        // Not the next one to run.
+        let err =
+            plan_migrations(&d, &history, &[progress(&file("V3__c.sql"), 1)], None).unwrap_err().to_string();
+        assert!(err.contains("isn't the next one"), "{err}");
+        // Missing file.
+        let err = plan_migrations(&dir(&["V1__a.sql"]), &history, &[progress(&v2, 1)], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing"), "{err}");
+        // Beyond --to: left alone.
+        let plan = plan_migrations(&d, &history, &[progress(&file("V3__c.sql"), 1)], Some(1)).unwrap();
+        assert!(plan.is_empty() && plan.resume.is_none());
+
+        let states: Vec<String> = status(&d, &history, &[progress(&v2, 1)])
+            .iter()
+            .map(|e| format!("{} {}", e.version, e.state))
+            .collect();
+        assert_eq!(states, ["1 executed", "2 partial (1/3 statements, last error: boom)", "3 pending"]);
+    }
 
     fn file(name: &str) -> MigrationFile {
         MigrationFile::parse(name, format!("-- {name}")).unwrap()
@@ -443,7 +842,7 @@ mod tests {
 
     #[test]
     fn fresh_database_without_baseline_runs_everything() {
-        let plan = plan_migrations(&dir(&["V1__a.sql", "V2__b.sql"]), &[], None).unwrap();
+        let plan = plan_migrations(&dir(&["V1__a.sql", "V2__b.sql"]), &[], &[], None).unwrap();
         assert_eq!(summary(&plan), ["execute V1__a", "execute V2__b"]);
         assert_eq!((plan.current_version, plan.target_version), (0, 2));
     }
@@ -451,9 +850,9 @@ mod tests {
     #[test]
     fn fresh_database_starts_from_the_latest_baseline() {
         let d = dir(&["V1__a.sql", "B2__base.sql", "V2__b.sql", "B3__base.sql", "V3__c.sql", "V4__d.sql"]);
-        let plan = plan_migrations(&d, &[], None).unwrap();
+        let plan = plan_migrations(&d, &[], &[], None).unwrap();
         assert_eq!(summary(&plan), ["execute B3__base", "execute V4__d"]);
-        let plan = plan_migrations(&d, &[], Some(2)).unwrap();
+        let plan = plan_migrations(&d, &[], &[], Some(2)).unwrap();
         assert_eq!(summary(&plan), ["execute B2__base"]);
     }
 
@@ -465,21 +864,21 @@ mod tests {
             applied("V3__c.sql", Execution::Executed),
             applied("V4__d.sql", Execution::Executed),
         ];
-        let plan = plan_migrations(&d, &history, None).unwrap();
+        let plan = plan_migrations(&d, &history, &[], None).unwrap();
         assert_eq!(summary(&plan), ["rebase B3__base [B3__base, V4__d]", "execute V5__e"]);
     }
 
     #[test]
     fn database_behind_baseline_with_kept_files_catches_up_then_rebases() {
         let d = dir(&["V1__a.sql", "V2__b.sql", "B2__base.sql", "V3__c.sql"]);
-        let plan = plan_migrations(&d, &[applied("V1__a.sql", Execution::Executed)], None).unwrap();
+        let plan = plan_migrations(&d, &[applied("V1__a.sql", Execution::Executed)], &[], None).unwrap();
         assert_eq!(summary(&plan), ["execute V2__b", "rebase B2__base [B2__base]", "execute V3__c"]);
     }
 
     #[test]
     fn database_behind_baseline_without_files_is_an_error() {
         let d = dir(&["B2__base.sql", "V3__c.sql"]);
-        let err = plan_migrations(&d, &[applied("V1__a.sql", Execution::Executed)], None).unwrap_err();
+        let err = plan_migrations(&d, &[applied("V1__a.sql", Execution::Executed)], &[], None).unwrap_err();
         assert!(err.to_string().contains("behind baseline"), "{err}");
     }
 
@@ -487,10 +886,10 @@ mod tests {
     fn rebased_database_only_runs_new_migrations() {
         let d = dir(&["B3__base.sql", "V4__d.sql"]);
         let history = [applied("B3__base.sql", Execution::Rebased)];
-        assert_eq!(summary(&plan_migrations(&d, &history, None).unwrap()), ["execute V4__d"]);
+        assert_eq!(summary(&plan_migrations(&d, &history, &[], None).unwrap()), ["execute V4__d"]);
         let history =
             [applied("B3__base.sql", Execution::Rebased), applied("V4__d.sql", Execution::Executed)];
-        assert!(plan_migrations(&d, &history, None).unwrap().is_empty());
+        assert!(plan_migrations(&d, &history, &[], None).unwrap().is_empty());
     }
 
     #[test]
@@ -498,17 +897,19 @@ mod tests {
         let d = dir(&["V1__a.sql"]);
         let mut h = applied("V1__a.sql", Execution::Executed);
         h.checksum = "0".repeat(64);
-        assert!(plan_migrations(&d, &[h], None).unwrap_err().to_string().contains("checksum mismatch"));
+        assert!(plan_migrations(&d, &[h], &[], None).unwrap_err().to_string().contains("checksum mismatch"));
     }
 
     #[test]
     fn missing_or_out_of_order_migrations_are_errors() {
-        let err = plan_migrations(&dir(&["V2__b.sql"]), &[applied("V1__a.sql", Execution::Executed)], None)
-            .unwrap_err();
+        let err =
+            plan_migrations(&dir(&["V2__b.sql"]), &[applied("V1__a.sql", Execution::Executed)], &[], None)
+                .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
         let err = plan_migrations(
             &dir(&["V1__a.sql", "V2__b.sql", "V3__c.sql"]),
             &[applied("V1__a.sql", Execution::Executed), applied("V3__c.sql", Execution::Executed)],
+            &[],
             None,
         )
         .unwrap_err();
@@ -520,7 +921,7 @@ mod tests {
         let d = dir(&["B2__base.sql", "V3__c.sql"]);
         let history = [applied("V1__a.sql", Execution::Executed), applied("V2__b.sql", Execution::Executed)];
         let states: Vec<String> =
-            status(&d, &history).iter().map(|e| format!("{} {}", e.version, e.state)).collect();
+            status(&d, &history, &[]).iter().map(|e| format!("{} {}", e.version, e.state)).collect();
         assert_eq!(
             states,
             [

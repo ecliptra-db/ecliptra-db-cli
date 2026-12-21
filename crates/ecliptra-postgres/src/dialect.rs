@@ -262,6 +262,10 @@ impl Dialect for PostgresDialect {
     fn apply_renames(&self, migration_sql: &str, db: &mut Database) {
         crate::renames::apply_renames(migration_sql, db)
     }
+
+    fn split_statements(&self, sql: &str) -> Vec<ecliptra_core::Statement> {
+        crate::sqlscan::split_statements(sql)
+    }
 }
 
 #[cfg(test)]

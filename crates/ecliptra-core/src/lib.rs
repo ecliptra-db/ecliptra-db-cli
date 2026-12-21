@@ -25,8 +25,11 @@ pub use analyze::{
     analyze, AnalysisConfig, AnalysisContext, ChangeTraits, Finding, IndexShape, Report, Severity,
 };
 pub use diff::{diff, Change};
-pub use driver::{ApplyOptions, ApplyReport, Dialect, Driver, MigrateOptions, MigrateReport, SqlSource};
+pub use driver::{
+    ApplyOptions, ApplyReport, Dialect, Driver, MigrateOptions, MigrateReport, ResolveReport, SqlSource,
+    Statement, StatementKind,
+};
 pub use error::{Error, Result};
-pub use migrate::{MigrationDir, MigrationFile, MigrationPlan};
+pub use migrate::{MigrationDir, MigrationFile, MigrationPlan, MigrationProgress, TxMode};
 pub use model::Database;
 pub use plan::{build_plan, Plan, Step};

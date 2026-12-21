@@ -113,9 +113,9 @@ diffed like a declarative plan, and that plan is analyzed. This means:
 - A file whose effect the declarative diff can't express (for example
   `ALTER TYPE ... RENAME VALUE`) can't be analyzed: `could not analyze <file>` is printed as a
   warning, and it doesn't fail the analysis.
-- Migrations run in one transaction, so the `CONCURRENTLY` alternatives in the hints can't go
-  into a migration file. Run them on each database out of band, and make the migration
-  idempotent (`CREATE INDEX IF NOT EXISTS`).
+- **Concurrent index builds are recognized.** In a `-- ecliptra:txmode none` migration,
+  indexes built or dropped with `CONCURRENTLY` don't trigger L002 or L008, because they don't
+  lock the table.
 
 JSON output (`migrate apply --format json`) has `analysis.files[]`, one entry per file with
 `file`, `error`, `failed`, `counts` and `findings`. Each finding has `change`, the
@@ -294,8 +294,12 @@ plus `CONCURRENTLY`:
 CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders USING btree (created_at);
 ```
 
-`CONCURRENTLY` can't run inside a transaction, which is why ecliptra doesn't do it itself.
-If the build fails it leaves an `INVALID` index behind; drop it and retry.
+`CONCURRENTLY` can't run inside a transaction, so the declarative `apply` doesn't do it
+itself. If the build fails it leaves an invalid index behind, which L009 reports.
+
+In the versioned workflow, put the statement in its own migration that starts with
+`-- ecliptra:txmode none` (see [migrations.md](migrations.md#building-indexes-concurrently)).
+L002 doesn't fire for indexes built that way.
 
 ### L003 set-not-null-scan
 
@@ -400,7 +404,9 @@ transaction the lock is held while the new definition is built (L002 also fires 
 build). Reads and writes wait for the whole rebuild.
 
 Safer: build the new definition under a new name with `CREATE INDEX CONCURRENTLY`, drop the
-old one with `DROP INDEX CONCURRENTLY`, and use the new name in the desired schema.
+old one with `DROP INDEX CONCURRENTLY`, and use the new name in the desired schema. A
+`txmode none` migration that drops and rebuilds the index concurrently doesn't trigger L008,
+but the index is missing while it is rebuilt.
 
 ### L009 invalid-index
 

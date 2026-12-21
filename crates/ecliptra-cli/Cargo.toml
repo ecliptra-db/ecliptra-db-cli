@@ -41,3 +41,8 @@ harness = false
 name = "migrations"
 path = "tests/migrations.rs"
 harness = false
+
+[[test]]
+name = "concurrent"
+path = "tests/concurrent.rs"
+harness = false

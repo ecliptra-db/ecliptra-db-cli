@@ -16,7 +16,7 @@ paths = ["schema"]               # files, directories (recursive, *.sql) or glob
 
 [apply]
 allow_destructive = false        # allow DROP of schemas, tables, columns, types
-lock_timeout = "10s"             # ms | s | m; applies to table locks and the ecliptra lock
+lock_timeout = "10s"             # ms | s | m | h; applies to table locks and the ecliptra lock
 history_schema = "ecliptra"      # where the history tables live; must not be managed
 
 [analysis]                       # plan analysis, see analysis.md
@@ -32,6 +32,8 @@ fail_on = "high"                 # in fail mode: low | medium | high | critical
 [migrations]                     # versioned workflow (`ecliptra migrate …`)
 dir = "migrations"
 version_format = "sequence"      # "sequence" (0001, 0002) or "timestamp" (YYYYMMDDHHMMSS, UTC)
+# concurrent_lock_timeout = "1h" # lock wait limit for `-- ecliptra:txmode none` migrations;
+                                 # unset or "0" waits as long as it takes
 ```
 
 ## Precedence
