@@ -38,9 +38,24 @@ of databases, such as Postgres shards, on one schema. That job needs:
 
 ## Install
 
-Download a binary from [Releases](https://github.com/ecliptra-db/ecliptra-db-cli/releases)
-(Linux x86_64 and arm64, macOS, Windows), use the container image
-`ghcr.io/ecliptra-db/ecliptra`, or build from source:
+Prebuilt binaries are for Linux on x86_64 and arm64. On Debian and Ubuntu, install with apt:
+
+```sh
+sudo install -d /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/ecliptra.asc \
+  https://github.com/ecliptra-db/ecliptra-db-cli/releases/latest/download/ecliptra.asc
+echo "deb [signed-by=/etc/apt/keyrings/ecliptra.asc] https://github.com/ecliptra-db/ecliptra-db-cli/releases/latest/download/ /" |
+  sudo tee /etc/apt/sources.list.d/ecliptra.list
+sudo apt update && sudo apt install ecliptra
+```
+
+`apt upgrade` then picks up new releases. The repository holds only the latest one; for a
+specific version, download its `.deb` or `.tar.gz` from
+[Releases](https://github.com/ecliptra-db/ecliptra-db-cli/releases). The binaries are static, so
+the `.tar.gz` works on any distribution.
+
+There is also a container image, `ghcr.io/ecliptra-db/ecliptra`. On other platforms, which
+aren't tested in CI, build from source:
 
 ```sh
 cargo install --git https://github.com/ecliptra-db/ecliptra-db-cli ecliptra-cli
